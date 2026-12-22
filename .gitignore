@@ -1,0 +1,57 @@
+# rust build output, several gigs and rebuilt by cargo
+target/
+
+# packaged release installers and binaries (.dmg, .exe, etc.)
+dist/
+
+# yes we use ai
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.gemini/
+.codex/
+.cursor/
+.cursorrules
+.windsurf/
+.windsurfrules
+.aider*
+.continue/
+.copilot/
+.github/copilot-instructions.md
+
+# os junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# local env and logs
+.env
+.env.*
+*.log
+
+# raw downloaded datasets (keep only data/sample/ tracked)
+data/raw/
+*.tar.zst
+*.jsonl
+*.parquet
+*.db
+
+# keep existing desktop app source code local for now (SE2 Week 1 tracks proposal/control artifacts only)
+core/
+native/
+scripts/
+.cargo/
+.github/
+Cargo.toml
+Cargo.lock
+flake.nix
+flake.lock
+NOTICE
