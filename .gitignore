@@ -1,10 +1,38 @@
-# rust build output, several gigs and rebuilt by cargo
+# Rust build artifacts
 target/
+**/*.rs.bk
 
-# packaged release installers and binaries (.dmg, .exe, etc.)
+# Packaged release installers & binaries
 dist/
+release/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.rpm
 
-# yes we use ai
+# Secrets, credentials, and local Cargo environment config
+.cargo/config.toml
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*credentials*.json
+
+# Local logs, caches, and databases
+*.log
+*.logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# AI & assistant local config files
 .claude/
 CLAUDE.md
 CLAUDE.local.md
@@ -21,37 +49,17 @@ GEMINI.md
 .copilot/
 .github/copilot-instructions.md
 
-# os junk
+# OS & editor files
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# editors
 .vscode/
 .idea/
 *.swp
 *~
 
-# local env and logs
-.env
-.env.*
-*.log
-
-# raw downloaded datasets (keep only data/sample/ tracked)
+# Raw datasets
 data/raw/
 *.tar.zst
 *.jsonl
 *.parquet
-*.db
-
-# keep existing desktop app source code local for now (SE2 Week 1 tracks proposal/control artifacts only)
-core/
-native/
-scripts/
-.cargo/
-.github/
-Cargo.toml
-Cargo.lock
-flake.nix
-flake.lock
-NOTICE

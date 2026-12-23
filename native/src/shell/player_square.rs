@@ -1,0 +1,126 @@
+// the full player's square look, the cover as a rounded card in the middle of its side with the seek bar and song under it, and nothing dissolving or reflected
+
+use super::cover_fade;
+use super::player::{seek_line, time_row, transport_row, video_mode_pill, Stage, LYRICS_FROM};
+use super::Shell;
+use crate::gfx::{Align, Color, Rect, Scene, TextSystem};
+use crate::theme::{bold, font, SURFACE, TEXT};
+use crate::ui::{col, id, row, sub, text, El, Ui};
+use crate::widgets::{bounce, hover};
+
+// the card's rounded corners, its share of the room left of the lyrics, and how much of the window's height it may take
+const RADIUS: f32 = 12.0;
+const SIDE_FRAC: f32 = 0.56;
+const HEIGHT_FRAC: f32 = 0.45;
+
+// from the card down, the gap, the times with the seek bar, Switch to video pill, title and artist, then the transport
+const INFO_GAP: f32 = 16.0;
+const INFO_H: f32 = 148.0;
+const TRANSPORT_H: f32 = 66.0;
+const MARGIN: f32 = 36.0;
+
+// a little shade over the whole wash, since nothing darkens the lyrics side the way the edge to edge look's panel does
+const SHADE: f32 = 0.12;
+
+// where the card sits for a window, worked out once a frame before anything is drawn
+pub(super) struct Card {
+    x: f32,
+    y: f32,
+    side: f32,
+    // how far the card rises when the transport shows and would otherwise run off the bottom
+    lift_room: f32,
+}
+
+impl Card {
+    pub fn new(w: f32, h: f32) -> Self {
+        let room = w * LYRICS_FROM;
+        let side = (room * SIDE_FRAC).min(h * HEIGHT_FRAC).min(h - INFO_GAP - INFO_H - TRANSPORT_H - MARGIN * 2.0).max(96.0);
+        // centred comfortably with room below for the seek bar, video pill, title, and transport buttons
+        let total_h = side + INFO_GAP + INFO_H + TRANSPORT_H;
+        let y = ((h - total_h) * 0.46).max(MARGIN);
+        Self { x: (room - side) * 0.5, y, side, lift_room: 0.0 }
+    }
+
+    // the pointer over the bottom of the card or the song under it, where the transport wakes up
+    pub fn near_info(&self, x: f32, y: f32) -> bool {
+        x > self.x - 40.0 && x < self.x + self.side + 40.0 && y > self.y + self.side * 0.7
+    }
+}
+
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage, card: &Card) {
+    let Stage { w, h, url, song, anim, controls_vis, time, .. } = *stage;
+    let (s, side) = (scene.scale(), card.side);
+    scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(SHADE));
+
+    // the card rises with the transport the same way the edge to edge look's title settles
+    let lift = card.lift_room * controls_vis;
+    let rect = Rect::new(card.x, card.y - lift, side, side);
+    let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
+    let live = shell.canvas_image;
+    let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
+    scene.soft(rect.translate(0.0, 18.0), RADIUS, 44.0, Color::BLACK.with_alpha(0.42));
+    if still.gap() > 0.001 && live_fade < 0.999 {
+        scene.fill(rect, RADIUS, SURFACE);
+    }
+    if live_fade < 0.999 {
+        still.draw(scene, rect, RADIUS, 1.0);
+    }
+    if let Some(cv) = live.filter(|_| live_fade > 0.001) {
+        scene.image(cv, rect, RADIUS, live_fade);
+    }
+    scene.stroke(rect, RADIUS, 0.75, Color::WHITE.with_alpha(0.08));
+
+    let top = rect.bottom() + INFO_GAP;
+    let info = info(shell, ui, side, controls_vis, time);
+    ui.render(scene, text_system, info, Rect::new(card.x, top, side, (h - top).max(0.0)));
+}
+
+// the times over the seek bar, Switch to video pill above the centered title, and the transport when it's awake
+fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, time: f32) -> El<'a> {
+    let can_video = shell.current.as_ref().is_some_and(|s| s.source.as_deref() != Some("local"));
+    let (title, from) = match &shell.current {
+        Some(s) => {
+            let album = s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+            let artists = s.artist_names();
+            (s.title.clone(), if album.is_empty() { artists } else { format!("{artists} — {album}") })
+        }
+        None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
+    };
+    let (position, duration) = (shell.fp_seek_scrub.unwrap_or_else(|| shell.position()), shell.duration());
+    let progress = if duration > 0.0 { (position / duration) as f32 } else { 0.0 };
+    let info_id = id("fp-song-info");
+    let lit = if shell.current.is_some() { hover(ui, info_id) } else { 0.0 };
+    let press = if shell.current.is_some() { bounce(ui, info_id, 1.0, 0.985) } else { 1.0 };
+    let transport = transport_row(shell, ui).margin(10.0, 0.0, 0.0, 0.0).opacity(controls_vis * controls_vis).offset(0.0, 10.0 * (1.0 - controls_vis));
+    let inset = (side * 0.04).clamp(6.0, 18.0);
+
+    let liked = shell.current.as_ref().is_some_and(|s| shell.liked_ids.contains(&s.id));
+    let mut stack = col()
+        .w_full()
+        .child(col().w_full().px(inset).child(time_row(position, duration)).child(seek_line(ui, progress, shell.playing(), time).margin(4.0, 0.0, 0.0, 0.0)));
+    if can_video || shell.current.is_some() {
+        let mut pills = row().w_full().justify_center().align_center().gap(8.0).margin(10.0, 0.0, 0.0, 0.0);
+        if can_video {
+            pills = pills.child(video_mode_pill(shell, ui, time));
+        }
+        if shell.current.is_some() {
+            pills = pills.child(super::player::like_heart_button(ui, id("fp-like"), liked, 34.0, 10.0));
+        }
+        stack = stack.child(pills);
+    }
+    stack
+        .child(
+            col()
+                .id(info_id)
+                .w_full()
+                .gap(3.0)
+                .pad(5.0, 10.0, 5.0, 10.0)
+                .margin(6.0, 0.0, 0.0, 0.0)
+                .radius(12.0)
+                .bg(Color::WHITE.with_alpha(0.09 * lit))
+                .scale(press)
+                .child(text(title, bold(15.5, TEXT).tracking(-0.02).lines(1).align(Align::Center)).w_full())
+                .child(text(from, font(14.0, Color::WHITE.with_alpha(0.68)).lines(1).align(Align::Center)).w_full()),
+        )
+        .child(transport)
+}

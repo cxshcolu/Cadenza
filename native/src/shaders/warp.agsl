@@ -1,0 +1,19 @@
+// the phone's player backdrop warp (CoverGradientBackdrop.kt) copied word for word, a soft copy of the cover slowly flowing like liquid
+uniform float2 resolution;
+uniform float time;
+uniform float zoom;
+uniform shader image;
+
+half4 main(float2 fragCoord) {
+    float2 centre = resolution * 0.5;
+    float2 p = centre + (fragCoord - centre) / zoom;
+    float2 uv = p / resolution;
+    float t = time * 0.5;
+
+    float2 warpOffset = float2(
+        sin(uv.y * 3.0 + t) * 0.05 + cos(uv.x * 2.0 - t * 0.6) * 0.04,
+        cos(uv.x * 3.0 + t * 0.7) * 0.05 + sin(uv.y * 2.5 + t * 0.9) * 0.04
+    );
+
+    return image.eval(p + warpOffset * resolution);
+}

@@ -1,0 +1,17 @@
+// a slow ripple through whatever it's on, the colour channels pulled a touch apart where the wave bends most
+uniform shader content;
+uniform float2 size;
+uniform float time;
+uniform float strength;
+
+half4 main(float2 p) {
+    float2 c = p / size - 0.5;
+    float d = length(c);
+    float wave = sin(d * 28.0 - time * 3.0) * exp(-d * 3.0);
+    float2 dir = d > 0.0001 ? c / d : float2(0.0);
+    float2 off = dir * wave * strength;
+    half4 g = content.eval(p + off);
+    half4 r = content.eval(p + off * 1.6);
+    half4 b = content.eval(p + off * 0.4);
+    return half4(r.r, g.g, b.b, g.a);
+}

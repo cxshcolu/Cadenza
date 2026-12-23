@@ -1,0 +1,41 @@
+// the phone's ambient backdrop (AmbientBackdrop.kt), copied word for word so both apps share one look
+uniform float2 resolution;
+uniform float time;
+uniform float4 grid[16];
+
+const float TAU = 6.2831853;
+
+half4 main(float2 fragCoord) {
+    float2 uv = fragCoord / resolution;
+    float t = time * TAU / 100.0;
+
+    // the picture fills the screen and turns a little each way about its middle, breathing in and out
+    float2 c = uv - 0.5;
+    c.x *= resolution.x / max(resolution.y, 1.0);
+    float a = 0.32 * sin(t) + 0.12 * sin(t * 3.0 + 1.1);
+    float s = 1.0 + 0.07 * sin(t * 2.0 + 0.6);
+    c = float2(c.x * cos(a) - c.y * sin(a), c.x * sin(a) + c.y * cos(a)) / s;
+
+    // a slow liquid warp, so the colours flow past each other instead of sliding as one sheet
+    c += 0.06 * float2(sin(c.y * 4.5 + t * 2.0), cos(c.x * 4.0 - t * 3.0));
+    c += 0.035 * float2(sin((c.x + c.y) * 7.0 - t * 4.0), cos((c.x - c.y) * 6.0 + t * 5.0));
+
+    // grid coordinates, each cell's centre on a whole number
+    float2 g = (c + 0.5) * 4.0 - 0.5;
+    float3 col = float3(0.0);
+    float sum = 0.0001;
+    for (int i = 0; i < 16; i++) {
+        float fi = float(i);
+        float row = floor(fi / 4.0);
+        float2 d = g - float2(fi - row * 4.0, row);
+        float w = exp(-dot(d, d) * 1.25);
+        col += grid[i].rgb * w;
+        sum += w;
+    }
+    col /= sum;
+
+    col *= 1.0 - 0.16 * smoothstep(0.6, 1.0, uv.y);
+    float grain = fract(sin(dot(fragCoord, float2(12.9898, 78.233))) * 43758.5453);
+    col += (grain - 0.5) / 255.0;
+    return half4(half3(col), 1.0);
+}

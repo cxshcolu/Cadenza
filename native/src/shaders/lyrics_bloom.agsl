@@ -1,0 +1,106 @@
+// the phone's lyric trailing bloom (BloomAgsl in LyricsGlowLine.kt), plus a thin glow on what's already sung that rises with the sweep
+uniform shader content;
+uniform float2 layerSize;
+uniform float headX;
+uniform float lineTop;
+uniform float lineBottom;
+uniform float lineStart;
+uniform float prevTop;
+uniform float prevBottom;
+uniform float prevEnd;
+uniform float hasPrev;
+uniform float flowDir;
+uniform float bloom;
+uniform float bloomR;
+uniform float bloomLag;
+uniform float bloomSpan;
+uniform float highQuality;
+// the thin glow's strength, where the sweep's lit edge is and the middle of its line, how wide its fade is, and one wrapped line's height
+uniform float rest;
+uniform float sweepX;
+uniform float sweepMid;
+uniform float soft;
+uniform float pitch;
+uniform float allLit;
+
+half4 sampleIn(float2 p) {
+    if (p.x < 0.0 || p.y < 0.0 || p.x > layerSize.x || p.y > layerSize.y) return half4(0.0);
+    return content.eval(p);
+}
+
+// lines above the head's are sung, lines below aren't, and on the head's own line the glow eases in behind the lit edge
+float sungAt(float2 coord) {
+    if (allLit > 0.5) return 1.0;
+    float edge = 1.0 - smoothstep(-soft, 0.0, (coord.x - sweepX) * flowDir);
+    float feather = max(bloomR * 1.5, pitch * 0.12);
+    float above = 1.0 - smoothstep(sweepMid - pitch * 0.5 - feather, sweepMid - pitch * 0.5 + feather, coord.y);
+    float below = smoothstep(sweepMid + pitch * 0.5 - feather, sweepMid + pitch * 0.5 + feather, coord.y);
+    return mix(mix(edge, 1.0, above), 0.0, below);
+}
+
+float bell1D(float dx) {
+    float ba = min(1.0, abs(dx + bloomLag) / max(bloomSpan, 1.0));
+    float bw = 1.0 - ba;
+    return bw * bw * (3.0 - 2.0 * bw);
+}
+
+float bandMask(float y, float lo, float hi, float fade) {
+    return smoothstep(lo, lo + fade, y) * (1.0 - smoothstep(hi - fade, hi, y));
+}
+
+// the bloom's bell, strongest a little behind the head and wrapping onto the line the sweep just left
+float bellAt(float2 coord) {
+    float fade = max(bloomR * 2.0, pitch * 0.20);
+    float dxCur = (coord.x - headX) * flowDir;
+    float cur = bandMask(coord.y, lineTop, lineBottom, fade) * bell1D(dxCur);
+
+    float prev = 0.0;
+    if (hasPrev > 0.5) {
+        float dxPrev = -((prevEnd - coord.x) + (headX - lineStart)) * flowDir;
+        prev = bandMask(coord.y, prevTop, prevBottom, fade) * bell1D(dxPrev);
+    }
+    return max(cur, prev);
+}
+
+half4 ring8(float2 coord, float r) {
+    float d = r * 0.70710678;
+    return sampleIn(coord + float2( r,  0.0))
+         + sampleIn(coord + float2(-r,  0.0))
+         + sampleIn(coord + float2( 0.0,  r))
+         + sampleIn(coord + float2( 0.0, -r))
+         + sampleIn(coord + float2( d,  d))
+         + sampleIn(coord + float2( d, -d))
+         + sampleIn(coord + float2(-d,  d))
+         + sampleIn(coord + float2(-d, -d));
+}
+
+half4 ring8Rot(float2 coord, float r) {
+    float a = r * 0.92387953;
+    float b = r * 0.38268343;
+    return sampleIn(coord + float2( a,  b))
+         + sampleIn(coord + float2( a, -b))
+         + sampleIn(coord + float2(-a,  b))
+         + sampleIn(coord + float2(-a, -b))
+         + sampleIn(coord + float2( b,  a))
+         + sampleIn(coord + float2( b, -a))
+         + sampleIn(coord + float2(-b,  a))
+         + sampleIn(coord + float2(-b, -a));
+}
+
+half4 main(float2 coord) {
+    half4 c = sampleIn(coord);
+
+    float gain = 0.0;
+    if (rest > 0.0) gain += rest * sungAt(coord);
+    if (bloom > 0.0) gain += bloom * bellAt(coord);
+    if (gain <= 0.0) return c;
+
+    half4 b = ring8(coord, bloomR * 0.5) * 0.55
+            + ring8Rot(coord, bloomR) * 0.35;
+    half wSum = 8.0 * (0.55 + 0.35);
+    if (highQuality > 0.5) {
+        b += ring8(coord, bloomR * 1.5) * 0.15;
+        wSum += 8.0 * 0.15;
+    }
+    return c + b * (gain / wSum);
+}

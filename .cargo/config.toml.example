@@ -1,0 +1,10 @@
+# Copy this file to `.cargo/config.toml` (gitignored) and fill in your own optional credentials.
+# Cadenza builds and runs fine even if all values below are left empty.
+
+[env]
+DISCORD_CLIENT_ID = ""
+GOOGLE_DESKTOP_CLIENT_ID = ""
+GOOGLE_DESKTOP_CLIENT_SECRET = ""
+SPOTIFY_CLIENT_ID = ""
+SUPABASE_URL = ""
+SUPABASE_ANON_KEY = ""

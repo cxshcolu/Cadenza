@@ -1,0 +1,108 @@
+[package]
+name = "cadenza-native"
+version = "1.0.0"
+description = "Cadenza, a native GPU-accelerated desktop music player"
+authors = ["Cadenza"]
+edition = "2021"
+default-run = "cadenza"
+
+[[bin]]
+name = "cadenza"
+path = "src/main.rs"
+
+[[bin]]
+name = "cadenza-mcp"
+path = "src/bin/cadenza_mcp.rs"
+
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "glsl", "naga-ir", "metal", "vulkan", "dx12"] }
+winit = "0.30.13"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+etagere = "0.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# youtube music, lyrics and the rest of the backend
+cadenza-core = { path = "../core" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# the same client the core crate uses, for downloading songs in ranged chunks
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+# serde for JSON IPC message parsing
+serde = { version = "1", features = ["derive"] }
+# the first name for the home page's hello
+whoami = "2.1.3"
+# playback, youtube's aac streams and every common song file a phone or this computer keeps, decoded in pure rust and played through the system's audio output
+symphonia = { version = "0.6", default-features = false, features = ["aac", "alac", "isomp4", "flac", "mp3", "ogg", "vorbis", "mkv", "wav", "pcm", "aiff"] }
+# opus in ogg or webm, the format a phone's own downloads and many song files come in, also pure rust
+symphonia-opus = "0.1.3"
+# pure rust h.264 decoder for animated covers and artist banners on every platform without needing system ffmpeg
+rust_h264 = { version = "0.6", default-features = false, features = ["std"] }
+cpal = "0.18"
+rtrb = "0.4"
+rubato = "5"
+# css style flexbox and grid layout
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+# the svg icons, drawn into the glyph atlas, so no text or bitmap support is needed
+resvg = { version = "0.50", default-features = false }
+# offline lyric readings, japanese with the same ipadic dictionary the phone's kuromoji uses, and chinese pinyin
+lindera = { version = "7.2", default-features = false, features = ["embed-ipadic"] }
+pinyin = "0.11"
+# the system language, so the app speaks korean on a korean computer (already in the tree through cosmic-text)
+sys-locale = "0.3"
+# lyrics sometimes use look-alike radical characters (⼆⼈ for 二人), and nfkc turns them back into the kanji the dictionary knows
+unicode-normalization = "0.1"
+
+# the clipboard and file pickers are the desktop's own, and the phone builds go without them for now (see src/system.rs)
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# share copies a song's link as text only, so the image support it brings by default stays off
+# wayland-data-control reads what any wayland app copies; with x11 alone a wayland session pastes the old x11 clipboard, or nothing
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# file dialog for choosing a playlist cover picture, and xdg-portal avoids pulling gtk or wayland on linux
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# cross-platform WebView for attestation token generation (WebView2 on Windows, WKWebView on macOS, webkit2gtk on Linux)
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
+
+# on a phone the window is android's NativeActivity, which winit starts the app inside
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+
+# on an iphone the music app's audio session keeps songs playing in the background and past the silent switch, and the clipboard is uikit's, all already pulled in by cpal and winit
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# the exe's icon in explorer and the taskbar
+winresource = { version = "0.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28.0"
+# the system media controls, so the taskbar, the media keys and other media apps see what's playing
+souvlaki = { version = "0.9.3", default-features = false }
+# windows media foundation + d3d11 dxva hardware h.264 video decoding (zero external dlls)
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# pure-rust d-bus for the mpris media controls, on zbus 5 so it shares one copy with the tray
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+# the statusnotifieritem tray icon without pulling gtk or appindicator c libraries
+ksni = "0.3"
+# gtk for WebView on Linux (webkit2gtk requires it)
+gtk = "0.19"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# finder style unified toolbar inset for the macos traffic lights, already pulled in by winit
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSProcessInfo", "NSObject", "NSNotification", "NSOperation", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSDistributedNotificationCenter", "NSDictionary", "objc2-core-services"] }
+# hears the window go in and out of fullscreen, already pulled in by rfd and wgpu
+block2 = "0.6"

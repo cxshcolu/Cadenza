@@ -1,0 +1,29 @@
+Cadenza — Open-Source Attributions & Notices
+=============================================
+
+Cadenza is free, open-source software licensed under the GNU General Public License v3.0
+(see LICENSE). No features are placed behind paywalls.
+
+Project Repository:
+- https://github.com/cxshcolu/Cadenza
+
+Core Open-Source Libraries & Technologies:
+- Rust (https://www.rust-lang.org)
+- wgpu — Cross-platform GPU rendering (https://wgpu.rs)
+- winit — Cross-platform windowing & input (https://github.com/rust-windowing/winit)
+- cosmic-text — Text shaping & font rendering (https://github.com/pop-os/cosmic-text)
+- taffy — Flexbox & Grid UI layout engine (https://github.com/DioxusLabs/taffy)
+- resvg — SVG icon rasterizer (https://github.com/RazrFalcon/resvg)
+- Symphonia — Pure-Rust audio demuxing & decoding (https://github.com/pdeljanov/Symphonia)
+- cpal — Cross-platform audio output (https://github.com/RustAudio/cpal)
+- rubato — High-quality audio resampling (https://github.com/HEnquist/rubato)
+- rusqlite — Embedded SQLite engine (https://github.com/rusqlite/rusqlite)
+- lofty — Audio metadata & tag reader (https://github.com/Serial-ATA/lofty-rs)
+- lindera & pinyin — Offline Japanese & Chinese lyric readings
+
+Open Ecosystems & Community Projects:
+- LRCLIB — Open synced lyrics database (https://lrclib.net)
+- AutoEq — Open headphone equalization database (https://github.com/jaakkopasanen/AutoEq)
+- SponsorBlock — Open community segment database (https://sponsor.ajay.app)
+- Exportify — Open Spotify playlist export tool (https://exportify.net)
+- ViviMusic, Metrolist, SimpMusic, ArchiveTune, RiMusic / InnerTube, Better Lyrics, and LyricsPlus.
