@@ -1,6 +1,0 @@
-# Core evaluation runs on Python 3.10+ standard library.
-# Optional packages for plotting & notebooks:
-pytest>=8.0.0
-matplotlib>=3.8.0
-pandas>=2.2.0
-numpy>=1.26.0
