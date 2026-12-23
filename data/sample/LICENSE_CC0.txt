@@ -1,7 +1,0 @@
-CC0 1.0 Universal (CC0 1.0) Public Domain Dedication
-
-The synthetic 50-row anonymized listening-event sample in this directory
-(listening_events_sample.csv) is dedicated to the public domain under CC0 1.0.
-No real user identities or personally identifiable information are included.
-
-Full license text: https://creativecommons.org/publicdomain/zero/1.0/
