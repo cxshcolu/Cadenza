@@ -9,7 +9,7 @@
   <p>
     <img src="https://img.shields.io/badge/license-GPL--3.0-f5a623?style=flat-square" alt="License: GPL-3.0"/>
     <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20wgpu-1b1f2a?style=flat-square" alt="Built with Rust and wgpu"/>
-    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-34d399?style=flat-square" alt="Platforms"/>
+    <img src="https://img.shields.io/badge/platform-Windows-34d399?style=flat-square" alt="Platform: Windows"/>
   </p>
 
 </div>
