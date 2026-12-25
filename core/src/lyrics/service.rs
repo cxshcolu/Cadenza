@@ -461,8 +461,13 @@ impl LyricsService {
                 1
             };
 
-            // the phone's LyricsHelper.kt weights, script first, then timed beats plain, a hindi bonus, features (duet 4, unsplit word 3, backing 2), then provider order
-            let timed_score: i64 = if candidate.lyrics.sync >= LyricsSync::Line { 1 } else { 0 };
+            // Script first, then Word-by-Word decisively beats Line-synced which beats Plain
+            let timed_score: i64 = match candidate.lyrics.sync {
+                LyricsSync::Word if !Self::is_syllable_split(&candidate.lyrics) => 2,
+                LyricsSync::Word => 1,
+                LyricsSync::Line => 1,
+                LyricsSync::Plain => 0,
+            };
             // with the override on, the user's order comes straight after the language and the timing
             if order_first {
                 return script_score * 1_000_000 + timed_score * 100_000 + provider_count.saturating_sub(candidate.order) as i64;
@@ -476,8 +481,8 @@ impl LyricsService {
             };
             let word_ok = candidate.lyrics.sync == LyricsSync::Word && !Self::is_syllable_split(&candidate.lyrics);
             let has_bg = candidate.lyrics.lines.iter().any(|l| l.backing.is_some());
-            let features: i64 = (if candidate.lyrics.has_duet { 4 } else { 0 })
-                + (if word_ok { 3 } else { 0 })
+            let features: i64 = (if word_ok { 20 } else { 0 })
+                + (if candidate.lyrics.has_duet { 4 } else { 0 })
                 + (if has_bg { 2 } else { 0 });
             let order_score: i64 = if chinese_song && candidate.provider.is_chinese() {
                 (provider_count * 2).saturating_sub(candidate.order) as i64

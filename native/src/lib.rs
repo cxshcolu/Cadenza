@@ -11,6 +11,7 @@ mod gnome_panel;
 mod images;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod instance;
+mod lyrics_cache;
 mod mcp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mpris;
@@ -75,17 +76,17 @@ const RESIZE_EDGE: f32 = 6.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 // how far a finger can wander and still count as a tap rather than a scroll, in scene units
-const TAP_SLOP: f32 = 10.0;
+const TAP_SLOP: f32 = 12.0;
 
 // a finger held this long without moving is the phone's right click, opening the menu for what's under it
 const LONG_PRESS: Duration = Duration::from_millis(480);
 
-// a flicked list keeps gliding and slows like ios's normal scroll deceleration, stopping once it's barely moving
-const FLING_DECAY: f32 = 2.4;
-const FLING_STOP: f32 = 24.0;
+// a flicked list keeps gliding and slows cleanly like native mobile scroll deceleration, stopping once it's barely moving
+const FLING_DECAY: f32 = 2.8;
+const FLING_STOP: f32 = 10.0;
 
 // a finger resting this long before it lifts means the list should stay put instead of gliding
-const FLING_HOLD: Duration = Duration::from_millis(70);
+const FLING_HOLD: Duration = Duration::from_millis(85);
 
 // the strip along the top that drags the window anywhere no button sits, covering the full height of the floating pill
 const DRAG_STRIP: f32 = 76.0;
@@ -169,29 +170,14 @@ pub fn run() {
     run_window(
         EventLoop::with_user_event().build(),
         gpu_prefs,
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         instance,
     );
-}
-
-// android hands over its activity, which the event loop has to be built around, and a private folder for the library and caches
-#[cfg(target_os = "android")]
-#[no_mangle]
-fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    use winit::platform::android::EventLoopBuilderExtAndroid;
-    if let Some(dir) = app.internal_data_path() {
-        std::env::set_var("MOCHY_DATA_DIR", &dir);
-        std::env::set_var("TMPDIR", dir.join("cache"));
-        let _ = std::fs::create_dir_all(dir.join("cache"));
-    }
-    diag::init();
-    run_window(EventLoop::with_user_event().with_android_app(app).build(), gfx::GpuPrefs::default());
 }
 
 fn run_window(
     event_loop: Result<EventLoop<()>, winit::error::EventLoopError>,
     gpu_prefs: gfx::GpuPrefs,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))] mut instance: Option<instance::Guard>,
+    mut instance: Option<instance::Guard>,
 ) {
     let event_loop = match event_loop {
         Ok(l) => l,
@@ -302,6 +288,12 @@ struct TrayWindow {
     maximized: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchAxis {
+    X,
+    Y,
+}
+
 // where a finger went down and was last seen, how fast it was going, and whether it has turned into a scroll or a long press
 #[derive(Clone, Copy)]
 struct Finger {
@@ -312,7 +304,9 @@ struct Finger {
     moved_at: Instant,
     velocity: (f32, f32),
     scrolling: bool,
+    axis: Option<TouchAxis>,
     held: bool,
+    edge_backed: bool,
 }
 
 impl ApplicationHandler for App {
@@ -488,6 +482,22 @@ impl ApplicationHandler for App {
                 r.dirty = true;
             }
             WindowEvent::Touch(touch) => r.touch(touch, scale),
+            WindowEvent::Ime(winit::event::Ime::Commit(txt)) => {
+                if r.ui.has_focus() && !txt.is_empty() {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        r.ui.input.typed.push_str(&clean);
+                        r.dirty = true;
+                        r.queue_redraw();
+                    }
+                    if txt.contains('\n') || txt.contains('\r') {
+                        r.ui.input.enter = true;
+                        r.blur_after_frame = system::MOBILE;
+                        r.dirty = true;
+                        r.queue_redraw();
+                    }
+                }
+            }
             WindowEvent::ModifiersChanged(m) => r.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 // f11 on desktop and ctrl+cmd+f on mac toggle real os fullscreen even while typing in a field
@@ -521,6 +531,9 @@ impl ApplicationHandler for App {
                         }
                         Key::Named(NamedKey::Enter) => {
                             r.ui.input.enter = true;
+                            if system::MOBILE {
+                                r.blur_after_frame = true;
+                            }
                             r.dirty = true;
                             return;
                         }
@@ -531,8 +544,11 @@ impl ApplicationHandler for App {
                             r.dirty = true;
                             return;
                         }
-                        Key::Named(NamedKey::Escape) => {
+                        Key::Named(NamedKey::Escape | NamedKey::GoBack | NamedKey::BrowserBack) => {
                             r.ui.input.escape = true;
+                            if system::MOBILE {
+                                r.blur_after_frame = true;
+                            }
                             r.dirty = true;
                             return;
                         }
@@ -565,13 +581,24 @@ impl ApplicationHandler for App {
                             }
                             return;
                         }
+                        Key::Named(NamedKey::Space) if !cmd && !r.modifiers.alt_key() => {
+                            r.ui.input.typed.push(' ');
+                            r.dirty = true;
+                            r.queue_redraw();
+                            return;
+                        }
                         _ => {}
                     }
                     if !cmd && !r.modifiers.alt_key() {
-                        if let Some(txt) = event.text.as_deref() {
+                        let fallback_char = match &event.logical_key {
+                            Key::Character(c) => Some(c.as_str()),
+                            _ => None,
+                        };
+                        if let Some(txt) = event.text.as_deref().filter(|s| !s.is_empty()).or(fallback_char) {
                             if !txt.is_empty() && !txt.chars().all(char::is_control) {
                                 r.ui.input.typed.push_str(txt);
                                 r.dirty = true;
+                                r.queue_redraw();
                             }
                         }
                     }
@@ -585,7 +612,7 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Space) => " ".to_string(),
                     Key::Named(NamedKey::ArrowRight) => "right".to_string(),
                     Key::Named(NamedKey::ArrowLeft) => "left".to_string(),
-                    Key::Named(NamedKey::Escape) => "escape".to_string(),
+                    Key::Named(NamedKey::Escape | NamedKey::GoBack | NamedKey::BrowserBack) => "escape".to_string(),
                     _ => return,
                 };
                 if r.shell.shortcut(&key, cmd, r.modifiers.alt_key()) {
@@ -768,9 +795,13 @@ impl Running {
             color_space,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            // double-buffered swapchain on macos/linux avoids holding a third full-resolution retina/vulkan drawable in ram
-            desired_maximum_frame_latency: if cfg!(any(target_os = "macos", target_os = "linux")) { 1 } else { 2 },
+            present_mode: if cfg!(target_os = "android") {
+                wgpu::PresentMode::Fifo
+            } else {
+                wgpu::PresentMode::AutoVsync
+            },
+            // double-buffered swapchain on macos/linux/android avoids holding a third full-resolution drawable in ram or backing up Adreno
+            desired_maximum_frame_latency: if cfg!(any(target_os = "macos", target_os = "linux", target_os = "android")) { 1 } else { 2 },
             alpha_mode,
             view_formats: vec![],
         };
@@ -902,6 +933,8 @@ impl Running {
 
     // the surface goes before android destroys the window under it; the music carries on in the background
     fn detach_surface(&mut self) {
+        // Wait for any in-flight Vulkan frames to finish before dropping VkSurfaceKHR (prevents Adreno GPU hangs on suspend)
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         self.surface = None;
         self.sync_background_state();
     }
@@ -933,23 +966,66 @@ impl Running {
         let now = Instant::now();
         match touch.phase {
             TouchPhase::Started if self.finger.is_none() => {
-                // a finger landing on a gliding list just stops it, the way ios does, instead of tapping what's under it
+                // a finger landing on a gliding list just stops it instead of tapping what's under it
                 let caught = self.fling.take().is_some();
-                self.finger = Some(Finger { id: touch.id, from: at, last: at, down_at: now, moved_at: now, velocity: (0.0, 0.0), scrolling: caught, held: false });
+                self.finger = Some(Finger {
+                    id: touch.id,
+                    from: at,
+                    last: at,
+                    down_at: now,
+                    moved_at: now,
+                    velocity: (0.0, 0.0),
+                    scrolling: caught,
+                    axis: None,
+                    held: false,
+                    edge_backed: false,
+                });
                 self.ui.input.moved(at.0, at.1);
                 self.ui.input.touching = true;
             }
             TouchPhase::Moved => {
                 let Some(finger) = self.finger.as_mut().filter(|f| f.id == touch.id) else { return };
-                if !finger.scrolling && !finger.held && (at.0 - finger.from.0).hypot(at.1 - finger.from.1) > TAP_SLOP {
+                let (total_dx, total_dy) = (at.0 - finger.from.0, at.1 - finger.from.1);
+                // Left-edge swipe-right back gesture on mobile (start within 30dp of left edge, swipe right > 68dp)
+                if !finger.edge_backed && finger.from.0 < 30.0 && total_dx > 68.0 && total_dx > total_dy.abs() * 1.5 {
+                    finger.edge_backed = true;
                     finger.scrolling = true;
+                    self.ui.input.back = true;
+                    self.ui.input.left();
+                    finger.last = at;
+                    finger.moved_at = now;
+                    self.dirty = true;
+                    self.queue_redraw();
+                    return;
+                }
+                if finger.edge_backed {
+                    finger.last = at;
+                    finger.moved_at = now;
+                    return;
+                }
+                if !finger.scrolling && !finger.held && total_dx.hypot(total_dy) > TAP_SLOP {
+                    finger.scrolling = true;
+                    finger.axis = Some(if total_dx.abs() > total_dy.abs() * 1.2 {
+                        TouchAxis::X
+                    } else {
+                        TouchAxis::Y
+                    });
+                    self.ui.input.left();
                 }
                 if finger.scrolling {
-                    let (dx, dy) = (finger.last.0 - at.0, finger.last.1 - at.1);
+                    let (mut dx, mut dy) = (finger.last.0 - at.0, finger.last.1 - at.1);
+                    match finger.axis {
+                        Some(TouchAxis::X) => dy = 0.0,
+                        Some(TouchAxis::Y) => dx = 0.0,
+                        None => {}
+                    }
+                    self.ui.input.moved(at.0, at.1);
                     self.ui.input.scrolled(dx, dy, true);
                     let dt = now.saturating_duration_since(finger.moved_at).as_secs_f32().max(1.0 / 240.0);
                     let (vx, vy) = (dx / dt, dy / dt);
-                    finger.velocity = (finger.velocity.0 * 0.4 + vx * 0.6, finger.velocity.1 * 0.4 + vy * 0.6);
+                    finger.velocity = (finger.velocity.0 * 0.30 + vx * 0.70, finger.velocity.1 * 0.30 + vy * 0.70);
+                } else {
+                    self.ui.input.moved(at.0, at.1);
                 }
                 finger.last = at;
                 finger.moved_at = now;
@@ -958,12 +1034,13 @@ impl Running {
                 let Some(finger) = self.finger.take() else { return };
                 self.ui.input.touching = false;
                 self.lift_pointer = true;
-                if finger.scrolling {
+                let total_travel = (at.0 - finger.from.0).hypot(at.1 - finger.from.1);
+                if finger.scrolling || total_travel > TAP_SLOP {
                     let (vx, vy) = finger.velocity;
                     let resting = now.saturating_duration_since(finger.moved_at) > FLING_HOLD;
-                    self.fling = (!resting && vx.hypot(vy) > FLING_STOP * 4.0).then_some((vx, vy));
+                    self.fling = (!resting && vx.hypot(vy) > FLING_STOP * 3.0).then_some((vx, vy));
                 } else if !finger.held {
-                    // down and up in the same frame is a click, the same as a quick mouse click
+                    // clean tap only when the finger stayed within TAP_SLOP (prevents swipes from opening cards/playlists)
                     self.ui.input.moved(at.0, at.1);
                     self.ui.input.button(true);
                     self.ui.input.button(false);
@@ -972,6 +1049,7 @@ impl Running {
             TouchPhase::Cancelled => {
                 self.finger = None;
                 self.ui.input.touching = false;
+                self.ui.input.button(false);
                 self.lift_pointer = true;
             }
             _ => return,
@@ -1001,7 +1079,7 @@ impl Running {
     }
 
     // after a tap or a scroll the finger is gone, so nothing should stay lit as if a mouse rested there, and the keyboard follows the text field
-    fn after_touch_frame(&mut self, window: &Window) {
+    fn after_touch_frame(&mut self, window: &Window, tapped: bool) {
         if self.lift_pointer && self.finger.is_none() && self.fling.is_none() {
             self.lift_pointer = false;
             self.ui.input.left();
@@ -1011,9 +1089,18 @@ impl Running {
             self.ui.blur();
         }
         let wanted = self.ui.has_focus();
-        if wanted != self.keyboard_up {
+        let tapped_focused = wanted && tapped;
+        if wanted != self.keyboard_up || tapped_focused {
             self.keyboard_up = wanted;
             window.set_ime_allowed(wanted);
+            #[cfg(target_os = "android")]
+            if let Some(app) = ANDROID_APP.get() {
+                if wanted {
+                    app.show_soft_input(true);
+                } else {
+                    app.hide_soft_input(true);
+                }
+            }
         }
     }
 
@@ -1111,10 +1198,19 @@ impl Running {
                 if !self.focused {
                     self.surface_occluded = true;
                     self.sync_background_state();
+                } else {
+                    self.next_wake = Some(Instant::now() + Duration::from_millis(33));
                 }
                 return;
             }
-            _ => return,
+            Some(_) => {
+                self.renderer.clear_pool(&self.gpu);
+                let _ = self.shell.sweep_idle(&mut self.renderer);
+                os_trim_memory();
+                self.next_wake = Some(Instant::now() + Duration::from_millis(100));
+                return;
+            }
+            None => return,
         };
 
         let now = Instant::now();
@@ -1133,9 +1229,13 @@ impl Running {
         self.scene.begin(lw, lh, scale);
         self.ui.begin(time, dt);
         self.shell.frame(&mut self.ui, &mut self.scene, &mut self.text, time);
+        if self.ui.reordering {
+            self.fling = None;
+        }
+        let tapped = self.ui.input.released;
         let ui_moving = self.ui.end() || self.fling.is_some();
         if system::MOBILE {
-            self.after_touch_frame(&window);
+            self.after_touch_frame(&window, tapped);
         }
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1184,10 +1284,12 @@ impl Running {
         }
     }
 
-    // caps live motion cleanly so high-refresh monitors (120-240Hz) and 24-30fps music videos never burn unnecessary GPU
+    // caps live motion across desktop, mobile and software renderers so the GPU queue never starves SurfaceFlinger on Android
     fn frame_cap(&self) -> Option<Duration> {
         if self.software || self.shell.is_restricted() {
             Some(CAPPED_FRAME)
+        } else if system::MOBILE {
+            Some(Duration::from_millis(16))
         } else if self.shell.full_open && self.shell.video_mode && self.shell.yt_video_image.is_some() {
             Some(Duration::from_millis(30))
         } else {
@@ -1574,6 +1676,8 @@ fn os_trim_memory() {
 
 // wraps surface reconfiguration in an autorelease pool on apple platforms so resize drawables release immediately
 fn configure_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
+    #[cfg(target_os = "android")]
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     objc2::rc::autoreleasepool(|_| surface.configure(device, config));
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -1672,7 +1776,18 @@ fn safe_insets(window: &Window) -> shell::Insets {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "android")]
+fn safe_insets(_window: &Window) -> shell::Insets {
+    // clears Android's status bar / punch-hole camera at the top and gesture navigation bar at the foot
+    shell::Insets {
+        top: 38.0,
+        bottom: 20.0,
+        left: 0.0,
+        right: 0.0,
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn safe_insets(_window: &Window) -> shell::Insets {
     shell::Insets::default()
 }
@@ -1811,6 +1926,7 @@ mod diag {
     use std::sync::OnceLock;
 
     static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+    static EXT_LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
     fn path() -> &'static PathBuf {
         LOG_PATH.get_or_init(|| {
@@ -1820,12 +1936,25 @@ mod diag {
         })
     }
 
+    fn ext_path() -> Option<&'static PathBuf> {
+        EXT_LOG_PATH
+            .get_or_init(|| {
+                std::env::var_os("CADENZA_EXTERNAL_LOG_DIR").map(|root| {
+                    let dir = PathBuf::from(root).join("Cadenza");
+                    let _ = fs::create_dir_all(&dir);
+                    dir.join("cadenza_logs.logs")
+                })
+            })
+            .as_ref()
+    }
+
     pub fn init() {
-        let p = path();
-        // the last run's log stays beside the new one, since reopening the app is what people do right after something went wrong
-        let _ = fs::rename(p, p.with_file_name("cadenza_logs.prev.logs"));
         let header = format!("cadenza {} ({}/{})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
-        let _ = fs::write(p, header);
+        for p in std::iter::once(path()).chain(ext_path()) {
+            // the last run's log stays beside the new one, since reopening the app is what people do right after something went wrong
+            let _ = fs::rename(p, p.with_file_name("cadenza_logs.prev.logs"));
+            let _ = fs::write(p, &header);
+        }
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             log(&format!("panic: {info}"));
@@ -1834,8 +1963,10 @@ mod diag {
     }
 
     pub fn log(line: &str) {
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path()) {
-            let _ = writeln!(f, "{line}");
+        for p in std::iter::once(path()).chain(ext_path()) {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{line}");
+            }
         }
     }
 

@@ -5,6 +5,7 @@ target/
 # Packaged release installers & binaries
 dist/
 release/
+releases/
 *.exe
 *.msi
 *.dmg
@@ -20,6 +21,8 @@ release/
 *.key
 *.p12
 *.pfx
+*.keystore
+*.jks
 *secret*
 *credentials*.json
 

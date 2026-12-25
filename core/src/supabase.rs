@@ -73,6 +73,17 @@ pub struct TelemetryEvent {
     pub skipped: bool,
 }
 
+/// Identifies the platform this Cadenza build is running on: `"android"`, `"ios"`, or `"desktop"`.
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else {
+        "desktop"
+    }
+}
+
 /// Generates a fresh random install UUID v4 for pseudonymous telemetry.
 pub fn new_install_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -99,7 +110,6 @@ pub fn oauth_authorize_url(cfg: &SupabaseConfig, provider: &str) -> String {
     )
 }
 
-/// Optional Google Desktop OAuth Client ID (when set, Google's sign-in screen says "to continue to Cadenza" instead of the Supabase URL).
 pub fn google_desktop_client_id() -> Option<String> {
     option_env!("GOOGLE_DESKTOP_CLIENT_ID")
         .map(str::to_string)
@@ -116,7 +126,6 @@ pub fn google_desktop_client_secret() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Builds a direct Google Desktop OAuth URL (displays "to continue to Cadenza" on Google's account chooser).
 pub fn google_desktop_authorize_url(client_id: &str) -> String {
     format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri=http%3A%2F%2F127.0.0.1%3A{}%2Fcallback&response_type=code&scope=openid%20profile%20email&prompt=select_account",
@@ -125,7 +134,6 @@ pub fn google_desktop_authorize_url(client_id: &str) -> String {
     )
 }
 
-/// Exchanges a direct Google Desktop OAuth authorization code for profile info and optionally registers the ID token with Supabase Auth.
 pub async fn exchange_google_desktop_code(
     http: &reqwest::Client,
     cfg: Option<&SupabaseConfig>,
@@ -142,15 +150,31 @@ pub async fn exchange_google_desktop_code(
     if let Some(sec) = client_secret.filter(|s| !s.is_empty()) {
         form.push(("client_secret", sec));
     }
-    let tok_resp = http
-        .post("https://oauth2.googleapis.com/token")
-        .form(&form)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| "Couldn't reach Google to complete sign-in.".to_string())?;
+    // Retry on transient network errors (Android suspends background sockets while Chrome is in foreground during OAuth)
+    let mut tok_resp = None;
+    let mut last_err = String::new();
+    for attempt in 0..6u64 {
+        match http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&form)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                tok_resp = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+            }
+        }
+    }
+    let tok_resp = tok_resp.ok_or_else(|| format!("Couldn't reach Google to complete sign-in ({last_err})."))?;
     if !tok_resp.status().is_success() {
-        return Err("Google rejected the sign-in code. Try again.".into());
+        let code = tok_resp.status().as_u16();
+        return Err(format!("Google rejected the sign-in code (HTTP {code}). Try again."));
     }
     let tok_json: Value = tok_resp.json().await.map_err(|_| "Unexpected response from Google.".to_string())?;
     let access_token = tok_json
@@ -173,13 +197,23 @@ pub async fn exchange_google_desktop_code(
         let _ = req.send().await;
     }
 
-    let info_resp = http
-        .get("https://openidconnect.googleapis.com/v1/userinfo")
-        .header("Authorization", format!("Bearer {access_token}"))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| "Couldn't fetch your Google profile.".to_string())?;
+    let mut info_resp = None;
+    for attempt in 0..5u64 {
+        match http
+            .get("https://openidconnect.googleapis.com/v1/userinfo")
+            .header("Authorization", format!("Bearer {access_token}"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                info_resp = Some(r);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await,
+        }
+    }
+    let info_resp = info_resp.ok_or_else(|| "Couldn't fetch your Google profile.".to_string())?;
     let info: Value = info_resp.json().await.map_err(|_| "Unexpected Google profile reply.".to_string())?;
     let id = info.get("sub").and_then(Value::as_str).unwrap_or("google-user").to_string();
     let display_name = info
@@ -223,11 +257,31 @@ pub async fn fetch_supabase_user(
         return Err("Sign-in session expired. Try again.".into());
     }
     let val: Value = resp.json().await.map_err(|_| "Unexpected sign-in response. Try again.".to_string())?;
-    let id = val.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let meta = val.get("user_metadata").unwrap_or(&Value::Null);
+    // Prefer the canonical upstream provider ID (Google `sub` / Discord snowflake) so Desktop, Android, and iOS
+    // always resolve to the same `CD-N` account regardless of whether direct OAuth or Supabase Auth was used.
+    let identity_id = val
+        .get("identities")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|it| it.get("provider").and_then(Value::as_str) == Some(provider))
+                .and_then(|it| {
+                    it.get("id")
+                        .or_else(|| it.get("identity_data").and_then(|d| d.get("provider_id").or_else(|| d.get("sub"))))
+                        .and_then(Value::as_str)
+                })
+        });
+    let id = identity_id
+        .or_else(|| meta.get("provider_id").and_then(Value::as_str))
+        .or_else(|| meta.get("sub").and_then(Value::as_str))
+        .or_else(|| val.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if id.is_empty() {
         return Err("Couldn't read user ID from sign-in response.".into());
     }
-    let meta = val.get("user_metadata").unwrap_or(&Value::Null);
     let display_name = meta
         .get("full_name")
         .or_else(|| meta.get("name"))
@@ -259,30 +313,94 @@ pub async fn resolve_guest_id(
     cfg: &SupabaseConfig,
     install_uuid: &str,
 ) -> Result<String, String> {
-    let mut req = http
-        .post(format!("{}/rest/v1/rpc/resolve_guest_id", cfg.url))
-        .header("apikey", &cfg.anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({ "p_install_uuid": install_uuid }))
-        .timeout(Duration::from_secs(10));
-    if cfg.anon_key.starts_with("eyJ") {
-        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Guest ID lookup failed: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Guest ID RPC returned HTTP {code}: {body}"));
-    }
+    let url = format!("{}/rest/v1/rpc/resolve_guest_id", cfg.url);
+    let body_with_plat = serde_json::json!({
+        "p_install_uuid": install_uuid,
+        "p_platform": current_platform()
+    });
+    let body_legacy = serde_json::json!({ "p_install_uuid": install_uuid });
+    let resp = rpc_with_platform_fallback(http, cfg, &url, &body_with_plat, &body_legacy, "Guest ID").await?;
     let val: Value = resp.json().await.map_err(|_| "Unexpected Guest ID reply".to_string())?;
     val.as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| "Empty Guest ID".to_string())
+}
+
+fn format_postgrest_error(status: u16, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        let code = v.get("code").and_then(Value::as_str).unwrap_or("");
+        let msg = v.get("message").and_then(Value::as_str).unwrap_or("").trim();
+        let details = v.get("details").and_then(Value::as_str).unwrap_or("").trim();
+        if !msg.is_empty() {
+            if !code.is_empty() && !details.is_empty() {
+                return format!("HTTP {status} ({code}): {msg} — {details}");
+            }
+            if !code.is_empty() {
+                return format!("HTTP {status} ({code}): {msg}");
+            }
+            return format!("HTTP {status}: {msg}");
+        }
+    }
+    format!("HTTP {status}: {body}")
+}
+
+// Calls a Supabase RPC with `p_platform`, retrying transient network errors (e.g. Android waking from Chrome)
+// and automatically falling back to the legacy signature without `p_platform` if the DB schema hasn't added it yet.
+async fn rpc_with_platform_fallback(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    url: &str,
+    with_platform: &Value,
+    without_platform: &Value,
+    label: &str,
+) -> Result<reqwest::Response, String> {
+    let send_once = |payload: &Value| {
+        let mut req = http
+            .post(url)
+            .header("apikey", &cfg.anon_key)
+            .header("Content-Type", "application/json")
+            .json(payload)
+            .timeout(Duration::from_secs(12));
+        if cfg.anon_key.starts_with("eyJ") {
+            req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        req.send()
+    };
+
+    let mut resp = None;
+    let mut last_err = String::new();
+    for attempt in 0..4u64 {
+        match send_once(with_platform).await {
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+            }
+        }
+    }
+    let mut resp = resp.ok_or_else(|| format!("{label} RPC failed: {last_err}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if body.contains("CONFLICT") {
+            return Err(format!("{label}: {}", format_postgrest_error(code, &body)));
+        }
+        // Any non-conflict error (HTTP 300 overload ambiguity, 400/404 missing param, 500 missing column) -> retry legacy signature without p_platform
+        resp = send_once(without_platform)
+            .await
+            .map_err(|e| format!("{label} fallback RPC failed: {e}"))?;
+        if !resp.status().is_success() {
+            let final_code = resp.status().as_u16();
+            let final_body = resp.text().await.unwrap_or_default();
+            return Err(format!("{label}: {}", format_postgrest_error(final_code, &final_body)));
+        }
+    }
+    Ok(resp)
 }
 
 /// Atomic sign-in for a single provider (`"discord"` or `"google"`): returns existing `CD-N` or creates a new one (advisory-locked, zero duplicates).
@@ -296,27 +414,17 @@ pub async fn sign_in_provider(
     if pid.is_empty() {
         return Err("Empty provider user ID".to_string());
     }
-    let mut req = http
-        .post(format!("{}/rest/v1/rpc/sign_in_provider", cfg.url))
-        .header("apikey", &cfg.anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "p_provider": provider.trim(),
-            "p_provider_user_id": pid
-        }))
-        .timeout(Duration::from_secs(10));
-    if cfg.anon_key.starts_with("eyJ") {
-        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Sign-in RPC failed: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("sign_in_provider returned HTTP {code}: {body}"));
-    }
+    let url = format!("{}/rest/v1/rpc/sign_in_provider", cfg.url);
+    let with_plat = serde_json::json!({
+        "p_provider": provider.trim(),
+        "p_provider_user_id": pid,
+        "p_platform": current_platform()
+    });
+    let legacy = serde_json::json!({
+        "p_provider": provider.trim(),
+        "p_provider_user_id": pid
+    });
+    let resp = rpc_with_platform_fallback(http, cfg, &url, &with_plat, &legacy, "sign_in_provider").await?;
     let val: Value = resp.json().await.map_err(|_| "Unexpected sign-in reply".to_string())?;
     val.as_str()
         .map(str::trim)
@@ -325,8 +433,6 @@ pub async fn sign_in_provider(
         .ok_or_else(|| "Empty Cadenza ID".to_string())
 }
 
-/// Atomically binds a second login provider (`"discord"` or `"google"`) to an existing `CD-N` account.
-/// Returns `Err("CONFLICT: ...")` if that provider login already belongs to a different Cadenza ID.
 pub async fn bind_provider(
     http: &reqwest::Client,
     cfg: &SupabaseConfig,
@@ -339,28 +445,19 @@ pub async fn bind_provider(
     if uid.is_empty() || pid.is_empty() {
         return Err("Missing userid or provider user ID".to_string());
     }
-    let mut req = http
-        .post(format!("{}/rest/v1/rpc/bind_provider", cfg.url))
-        .header("apikey", &cfg.anon_key)
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "p_userid": uid,
-            "p_provider": provider.trim(),
-            "p_provider_user_id": pid
-        }))
-        .timeout(Duration::from_secs(10));
-    if cfg.anon_key.starts_with("eyJ") {
-        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Bind RPC failed: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("bind_provider returned HTTP {code}: {body}"));
-    }
+    let url = format!("{}/rest/v1/rpc/bind_provider", cfg.url);
+    let with_plat = serde_json::json!({
+        "p_userid": uid,
+        "p_provider": provider.trim(),
+        "p_provider_user_id": pid,
+        "p_platform": current_platform()
+    });
+    let legacy = serde_json::json!({
+        "p_userid": uid,
+        "p_provider": provider.trim(),
+        "p_provider_user_id": pid
+    });
+    let resp = rpc_with_platform_fallback(http, cfg, &url, &with_plat, &legacy, "bind_provider").await?;
     let val: Value = resp.json().await.map_err(|_| "Unexpected bind reply".to_string())?;
     val.as_str()
         .map(str::trim)
@@ -400,13 +497,21 @@ pub async fn resolve_account_id(
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // If RPC function is missing (404 / PGRST202), fall back to direct REST lookup on cadenza_accounts
-        if code == 404 || body.contains("PGRST202") {
-            if let Ok(uid) = resolve_account_id_direct(http, cfg, dc, gg).await {
-                return Ok(uid);
+        if body.contains("CONFLICT") {
+            return Err(format!("Account ID RPC: {}", format_postgrest_error(code, &body)));
+        }
+        // Fall back to direct REST lookup/insert on cadenza_accounts if RPC is missing or hits a constraint (e.g. 23502)
+        match resolve_account_id_direct(http, cfg, dc, gg).await {
+            Ok(uid) => return Ok(uid),
+            Err(direct_err) if direct_err.contains("CONFLICT") => return Err(direct_err),
+            Err(direct_err) => {
+                return Err(format!(
+                    "RPC ({}) / Direct ({})",
+                    format_postgrest_error(code, &body),
+                    direct_err
+                ));
             }
         }
-        return Err(format!("Account ID RPC returned HTTP {code}: {body}"));
     }
     let val: Value = resp.json().await.map_err(|_| "Unexpected Account ID reply".to_string())?;
     val.as_str()
@@ -475,21 +580,126 @@ async fn resolve_account_id_direct(
             return Ok(uid.to_string());
         }
     }
-    Err("No matching account row".to_string())
+    // No existing row found: insert a new CD-N row directly via PostgREST
+    let mut max_num: u64 = 0;
+    let mut lreq = http
+        .get(format!("{}/rest/v1/cadenza_accounts", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[("select", "userid")])
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        lreq = lreq.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    if let Ok(lresp) = lreq.send().await {
+        if lresp.status().is_success() {
+            if let Ok(all_rows) = lresp.json::<Vec<Value>>().await {
+                for r in all_rows {
+                    if let Some(n) = r
+                        .get("userid")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix("CD-"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max_num = max_num.max(n);
+                    }
+                }
+            }
+        }
+    }
+    let mut last_err = "Direct account insert failed".to_string();
+    let mut include_platform = true;
+    for offset in 1..=5u64 {
+        let candidate = format!("CD-{}", max_num + offset);
+        let mut row = serde_json::Map::new();
+        row.insert("userid".into(), Value::String(candidate.clone()));
+        if include_platform {
+            row.insert("platform".into(), Value::String(current_platform().to_string()));
+        }
+        if let Some(d) = discord_id {
+            row.insert("discord_id".into(), Value::String(d.to_string()));
+        }
+        if let Some(g) = google_id {
+            row.insert("google_id".into(), Value::String(g.to_string()));
+        }
+        let mut ireq = http
+            .post(format!("{}/rest/v1/cadenza_accounts", cfg.url))
+            .header("apikey", &cfg.anon_key)
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=minimal")
+            .json(&Value::Object(row))
+            .timeout(Duration::from_secs(10));
+        if cfg.anon_key.starts_with("eyJ") {
+            ireq = ireq.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        match ireq.send().await {
+            Ok(iresp) if iresp.status().is_success() => return Ok(candidate),
+            Ok(iresp) => {
+                let code = iresp.status().as_u16();
+                let body = iresp.text().await.unwrap_or_default();
+                if include_platform && (body.contains("PGRST204") || body.contains("platform")) {
+                    include_platform = false;
+                    // retry same offset without `platform`
+                    let mut row2 = serde_json::Map::new();
+                    row2.insert("userid".into(), Value::String(candidate.clone()));
+                    if let Some(d) = discord_id {
+                        row2.insert("discord_id".into(), Value::String(d.to_string()));
+                    }
+                    if let Some(g) = google_id {
+                        row2.insert("google_id".into(), Value::String(g.to_string()));
+                    }
+                    let mut ireq2 = http
+                        .post(format!("{}/rest/v1/cadenza_accounts", cfg.url))
+                        .header("apikey", &cfg.anon_key)
+                        .header("Content-Type", "application/json")
+                        .header("Prefer", "return=minimal")
+                        .json(&Value::Object(row2))
+                        .timeout(Duration::from_secs(10));
+                    if cfg.anon_key.starts_with("eyJ") {
+                        ireq2 = ireq2.header("Authorization", format!("Bearer {}", cfg.anon_key));
+                    }
+                    if let Ok(r2) = ireq2.send().await {
+                        if r2.status().is_success() {
+                            return Ok(candidate);
+                        }
+                        let c2 = r2.status().as_u16();
+                        let b2 = r2.text().await.unwrap_or_default();
+                        last_err = format_postgrest_error(c2, &b2);
+                        if !b2.contains("23505") {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                last_err = format_postgrest_error(code, &body);
+                if !body.contains("23505") {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                break;
+            }
+        }
+    }
+    Err(last_err)
 }
 
-/// Inserts a single pseudonymous play/skip event into Supabase PostgreSQL via PostgREST.
+/// Inserts a single pseudonymous play/skip event into Supabase PostgreSQL via PostgREST, tagged with platform (`android` / `ios` / `desktop`).
 pub async fn send_telemetry_event(
     http: &reqwest::Client,
     cfg: &SupabaseConfig,
     event: &TelemetryEvent,
 ) -> Result<(), String> {
+    let mut payload = serde_json::to_value(event).unwrap_or(Value::Null);
+    if let Value::Object(ref mut map) = payload {
+        map.insert("platform".to_string(), Value::String(current_platform().to_string()));
+    }
     let mut req = http
         .post(format!("{}/rest/v1/listening_events", cfg.url))
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
         .header("Prefer", "return=minimal")
-        .json(event)
+        .json(&payload)
         .timeout(Duration::from_secs(10));
     if cfg.anon_key.starts_with("eyJ") {
         req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
@@ -498,10 +708,31 @@ pub async fn send_telemetry_event(
         .send()
         .await
         .map_err(|e| format!("Supabase telemetry sync failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Supabase telemetry returned HTTP {}", resp.status().as_u16()));
+    if resp.status().is_success() {
+        return Ok(());
     }
-    Ok(())
+    let code = resp.status().as_u16();
+    // If the `platform` column hasn't been added yet on older DBs, retry once without it so events still register
+    if code == 400 {
+        let mut retry = http
+            .post(format!("{}/rest/v1/listening_events", cfg.url))
+            .header("apikey", &cfg.anon_key)
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=minimal")
+            .json(event)
+            .timeout(Duration::from_secs(10));
+        if cfg.anon_key.starts_with("eyJ") {
+            retry = retry.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        if let Ok(r2) = retry.send().await {
+            if r2.status().is_success() {
+                return Ok(());
+            }
+        }
+    }
+    let body = resp.text().await.unwrap_or_default();
+    eprintln!("Supabase telemetry returned HTTP {code}: {body}");
+    Err(format!("Supabase telemetry returned HTTP {code}"))
 }
 
 /// Deletes all synced telemetry rows for a listener's userid (RA 10173 right to erasure).
@@ -611,7 +842,6 @@ pub async fn fetch_cloud_playlists(
         .header("apikey", &cfg.anon_key)
         .query(&[
             ("userid", format!("eq.{userid}")),
-            ("deleted_at", "is.null".to_string()),
             ("select", "id,userid,name,description,is_pinned,cover,songs_json,deleted_at".to_string()),
         ])
         .timeout(Duration::from_secs(12));
@@ -688,7 +918,6 @@ pub async fn fetch_cloud_liked(
         .header("apikey", &cfg.anon_key)
         .query(&[
             ("userid", format!("eq.{userid}")),
-            ("deleted_at", "is.null".to_string()),
             ("select", "userid,song_id,song_json,liked_at,deleted_at".to_string()),
         ])
         .timeout(Duration::from_secs(12));
@@ -733,6 +962,71 @@ pub async fn sync_cloud_like(
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("Like sync returned HTTP {}: {}", status.as_u16(), body));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudListenEvent {
+    pub userid: String,
+    pub song_id: String,
+    pub song_json: crate::youtube::models::SongItem,
+    pub duration_secs: i64,
+    pub played_at: i64,
+}
+
+pub async fn fetch_cloud_history(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+) -> Result<Vec<CloudListenEvent>, String> {
+    let mut req = http
+        .get(format!("{}/rest/v1/user_listening_history", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("select", "userid,song_id,song_json,duration_secs,played_at".to_string()),
+            ("order", "played_at.desc".to_string()),
+            ("limit", "500".to_string()),
+        ])
+        .timeout(Duration::from_secs(12));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| format!("History sync failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("History sync returned HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Vec<CloudListenEvent>>().await.map_err(|e| format!("History decode failed: {e}"))
+}
+
+pub async fn push_cloud_play(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+    song: &crate::youtube::models::SongItem,
+    played_at_ms: i64,
+) -> Result<(), String> {
+    let row = serde_json::json!({
+        "userid": userid,
+        "song_id": song.id,
+        "song_json": song,
+        "duration_secs": song.duration.unwrap_or(180),
+        "played_at": played_at_ms,
+    });
+    let mut req = http
+        .post(format!("{}/rest/v1/user_listening_history?on_conflict=userid,song_id,played_at", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "resolution=ignore-duplicates,return=minimal")
+        .json(&row)
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| format!("History push failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("History push HTTP {}", resp.status().as_u16()));
     }
     Ok(())
 }

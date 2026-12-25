@@ -68,7 +68,7 @@ use crate::pages::artist::{ArtistAction, ArtistView};
 use crate::pages::search::{SearchAction, SearchPage};
 use crate::pages::{Covers, Opened, Picks};
 use crate::theme::{BG, CONTENT_X, CONTENT_X_RAIL_HIDDEN, GUTTER, RIGHT_PANE_W, SURFACE};
-use crate::ui::{id, id_at, sub, Curve, Id, Ui};
+use crate::ui::{div, id, id_at, image, sub, Curve, Id, Ui};
 use cadenza_core::library::AppSettings;
 use cadenza_core::link::LinkStateView;
 use cadenza_core::lyrics::models::Lyrics;
@@ -162,6 +162,8 @@ pub struct Shell {
     pub(crate) speed_menu_shown: Id,
     // per-song lyrics timing offsets in milliseconds, mirrored from the library snapshot
     pub(crate) lyrics_offsets: HashMap<String, i32>,
+    // automatic Wi-Fi / mobile data recovery timer when Home or Search failed offline
+    net_retry_at: f32,
     // replies that need the gpu, kept until the window draws again
     deferred: Vec<Reply>,
     // a message for the toast, and when it first showed
@@ -245,6 +247,7 @@ pub struct Shell {
     settings_loaded: bool,
     library_empty: Option<bool>,
     liked_ids: HashSet<String>,
+    downloaded_ids: HashSet<String>,
     mirror_pushed_at: f32,
     mirror_sig: u64,
     home: Home,
@@ -348,6 +351,7 @@ impl Shell {
         backend.home();
         backend.library();
         backend.local_tracks();
+        backend.downloaded_ids();
         Ok(Self {
             tab: Tab::Home,
             last_tab: Tab::Home,
@@ -357,7 +361,7 @@ impl Shell {
             shuffle: false,
             repeat: false,
             mac: cfg!(target_os = "macos"),
-            phone: cfg!(target_os = "ios"),
+            phone: cfg!(any(target_os = "ios", target_os = "android")),
             insets: Insets::default(),
             window_request: None,
             maximized: false,
@@ -365,6 +369,7 @@ impl Shell {
             hidden: false,
             restricted: false,
             bg_media_pending: false,
+            net_retry_at: 0.0,
             retired_images: Vec::new(),
             shown_pane: PaneTab::Lyrics,
             current: None,
@@ -436,7 +441,7 @@ impl Shell {
             video_popover: VideoPopover::None,
             col_canvas: None,
             col_canvas_image: None,
-            wake,
+            wake: wake.clone(),
             fp_last_pointer: None,
             fp_controls_at: 0.0,
             fp_seek_scrub: None,
@@ -453,6 +458,7 @@ impl Shell {
             settings_loaded: false,
             library_empty: None,
             liked_ids: HashSet::new(),
+            downloaded_ids: HashSet::new(),
             mirror_pushed_at: -10.0,
             mirror_sig: 0,
             home: Home::new(gpu, renderer)?,
@@ -509,10 +515,10 @@ impl Shell {
         if self.onboarding.auto_checked || self.onboarding.open || !self.settings_loaded {
             return;
         }
-        let Some(empty) = self.library_empty else { return };
         self.onboarding.auto_checked = true;
-        if empty && !settings_prefs::onboarding_completed(&self.settings) {
-            self.onboarding.launch(&self.settings);
+        if !settings_prefs::onboarding_completed(&self.settings) {
+            // Skip the onboarding's internal splash on first-time launch since the boot splash already ran
+            self.onboarding.launch_skip_splash(&self.settings);
         }
     }
 
@@ -587,6 +593,7 @@ impl Shell {
         for id in self.retired_images.drain(..) {
             renderer.remove_image(id);
         }
+        self.auto_reconnect();
         self.onboarding.sync_resources(gpu, renderer);
         let marquee_wanted = if self.onboarding.open && self.onboarding.step == onboarding::Step::Ready {
             let n = if self.onboarding.username.trim().is_empty() {
@@ -759,13 +766,13 @@ impl Shell {
         } else if let Some(yt) = self.yt_video.as_mut() {
             // decode video while full player is open OR while docked in the right-sidebar Lyrics pane
             let showing = !self.hidden && (self.full_open || self.full_progress.is_some() || self.pane == Some(PaneTab::Lyrics));
-            yt.sync_clock(yt_pos, yt_paused);
+            yt.sync_clock(yt_pos, yt_paused, self.player.speed() as f64);
             yt.set_visible(showing);
             if showing {
                 self.yt_video_image = yt.upload(gpu, renderer);
                 if self.yt_video_image.is_some() {
                     let ready_at = *self.video_ready_at.get_or_insert(self.clock_at);
-                    if self.clock_at - ready_at >= 0.75 {
+                    if self.clock_at - ready_at >= 0.12 {
                         self.video_loading = false;
                     }
                 }
@@ -867,6 +874,7 @@ impl Shell {
             }
             Reply::Settings(s) => {
                 let first_load = !self.settings_loaded;
+                self.settings_loaded = true;
                 let was_canvas = settings_prefs::animated_covers_enabled(&self.settings);
                 let was_hq = settings_prefs::canvas_high_quality(&self.settings);
                 self.settings = s.clone();
@@ -874,6 +882,7 @@ impl Shell {
                 self.onboarding.sync_profile_from_settings(&s);
                 self.apply_settings();
                 self.refresh_greeting();
+                self.maybe_auto_launch_onboarding();
                 // if cover quality changed, refresh animated cover (and active on-demand video) right away
                 let now_canvas = settings_prefs::animated_covers_enabled(&self.settings);
                 let now_hq = settings_prefs::canvas_high_quality(&self.settings);
@@ -905,6 +914,15 @@ impl Shell {
                 }
             }
             Reply::Storage(stats) => self.storage = stats,
+            Reply::DownloadedIds(ids) => {
+                let is_dl_page = self.route.as_ref().is_some_and(|r| {
+                    matches!(&r.opened.id, CollectionId::Playlist(p) if p == crate::backend::LOCAL_DOWNLOADS_ID)
+                });
+                self.downloaded_ids = ids;
+                if is_dl_page {
+                    self.backend.collection(CollectionId::Playlist(crate::backend::LOCAL_DOWNLOADS_ID.to_string()));
+                }
+            }
             Reply::Session(session) => self.restore_session(session),
             Reply::LocalTracks { tracks, scanning } => self.local.accept(tracks, scanning),
             Reply::Outputs(list) => self.accept_outputs(list),
@@ -1139,6 +1157,7 @@ impl Shell {
             self.take_reply(reply);
         }
         self.take_side_replies();
+        #[cfg(not(target_os = "android"))]
         self.pump_mcp();
         self.tick_playback(time);
         self.tick_clock(time);
@@ -1150,13 +1169,53 @@ impl Shell {
         self.sync_smtc();
     }
 
+    // automatically reconnects and reloads Home / Search / Moods once Wi-Fi or mobile data comes back
+    fn auto_reconnect(&mut self) {
+        if self.hidden {
+            return;
+        }
+        let home_failed = matches!(self.home.feed, Feed::Failed);
+        let search_failed = matches!(self.search.results, Some(Err(_))) && !self.search.query.trim().is_empty();
+        let moods_failed = matches!(self.search.moods, Some(Err(_)));
+        if !home_failed && !search_failed && !moods_failed {
+            self.net_retry_at = 0.0;
+            return;
+        }
+        if self.clock_at < self.net_retry_at {
+            return;
+        }
+        self.net_retry_at = self.clock_at + 4.0;
+        self.backend.recover();
+        if home_failed {
+            self.home.feed = Feed::Loading;
+            self.backend.home();
+        }
+        if search_failed {
+            let q = self.search.query.trim().to_string();
+            let filter = crate::pages::search::FILTERS
+                .get(self.search.filter)
+                .and_then(|(_, f)| *f);
+            self.search.loading = true;
+            self.backend.search(&q, filter, self.settings.hide_explicit);
+        }
+        if moods_failed {
+            self.search.moods = None;
+            self.backend.moods();
+        }
+    }
+
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
     pub fn set_hidden(&mut self, hidden: bool) {
         self.hidden = hidden;
         if hidden {
+            self.player.set_meter_active(false);
             self.pause_decoders();
-        } else if !self.restricted {
-            self.resume_foreground_media();
+        } else {
+            // retry any failed offline views immediately when returning to the app (e.g. after turning Wi-Fi/data back on)
+            self.net_retry_at = 0.0;
+            if !self.restricted {
+                self.resume_foreground_media();
+            }
         }
     }
 
@@ -1207,6 +1266,7 @@ impl Shell {
     pub fn enter_background(&mut self, renderer: &mut Renderer) {
         self.hidden = true;
         self.restricted = true;
+        self.player.set_meter_active(false);
         self.release_video_gpu(renderer);
         self.pending_images.clear();
         self.pending_images.shrink_to_fit();
@@ -1276,13 +1336,14 @@ impl Shell {
             self.backend.canvas(song.clone(), hq);
         }
         if self.video_mode && self.yt_video.as_ref().is_none_or(|v| v.song_id() != song.id) {
-            self.backend.video_stream(song, self.video_quality);
+            let max_h = if self.phone { self.video_quality.min(480) } else { self.video_quality };
+            self.backend.video_stream(song, max_h);
         }
     }
 
-    // whether hidden window ticks are needed at all, only while there's a song or timer to look after
+    // whether hidden window ticks are needed at all — sleep completely when paused with no timer so background CPU stays near 0%
     pub fn needs_background(&self) -> bool {
-        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running()
+        self.playing() || self.buffering() || self.play.want_now.is_some() || self.sleep_timer.is_running()
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
@@ -1318,8 +1379,8 @@ impl Shell {
                     push(Duration::from_millis(28));
                 }
             } else if (self.playing() && lyrics_shown && synced_lyrics) || self.yt_ambient.is_fading(time) {
-                // cap full-player audio lyrics & warp to 60fps instead of burning GPU at 144-240Hz
-                push(Duration::from_millis(16));
+                // cap full-player audio lyrics & warp to 60fps on desktop and 40fps on mobile to keep thermals cool
+                push(Duration::from_millis(if self.phone { 25 } else { 16 }));
             }
         } else if self.playing() && self.pane == Some(PaneTab::Lyrics) && synced_lyrics {
             push(Duration::from_millis(16));
@@ -1327,7 +1388,7 @@ impl Shell {
         if self.full_open {
             // only animate the backdrop warp while actually playing so a paused player sits at 0% GPU
             if self.playing() && self.settings.animated_backgrounds && self.yt_video_image.is_none() {
-                push(Duration::from_millis(33));
+                push(Duration::from_millis(if self.phone { 50 } else { 33 }));
             }
             if let Some(left) = player::controls_hide_in(self, time) {
                 push(Duration::from_secs_f32(left.max(0.05)));
@@ -1352,8 +1413,15 @@ impl Shell {
             push(Duration::from_millis(60));
         }
         if self.playing() {
-            // animate the wavy snake seekbar smoothly at ~30fps when animations are enabled
-            if settings_prefs::animations_enabled(&self.settings) {
+            // on mobile, only animate at ~24fps inside the full player (wavy seekbar) and drop to 2fps on static tabs so the GPU stays cool;
+            // touches, scrolling, flings, and transitions still run at full 60fps via ui_moving
+            if self.phone {
+                if self.full_open && settings_prefs::animations_enabled(&self.settings) {
+                    push(Duration::from_millis(42));
+                } else {
+                    push(Duration::from_millis(500));
+                }
+            } else if settings_prefs::animations_enabled(&self.settings) {
                 push(Duration::from_millis(33));
             } else {
                 push(Duration::from_millis(500));
@@ -1372,6 +1440,12 @@ impl Shell {
         }
         if self.sleep_timer.is_running() {
             push(Duration::from_millis(500));
+        }
+        if matches!(self.home.feed, Feed::Failed)
+            || (matches!(self.search.results, Some(Err(_))) && !self.search.query.trim().is_empty())
+            || matches!(self.search.moods, Some(Err(_)))
+        {
+            push(Duration::from_secs(4));
         }
         if let Some((_, shown)) = &self.toast {
             match shown {
@@ -1411,7 +1485,12 @@ impl Shell {
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
         self.images.end_frame(renderer);
         // picked up from the next frame, so a change in settings shows right away
-        renderer.blur_quality = settings_prefs::blur_quality(&self.settings);
+        let q = settings_prefs::blur_quality(&self.settings);
+        renderer.blur_quality = if cfg!(target_os = "android") && q == crate::gfx::BlurQuality::High {
+            crate::gfx::BlurQuality::Low
+        } else {
+            q
+        };
     }
 
     // what pill.rs and pane.rs ask for covers through
@@ -1591,7 +1670,8 @@ impl Shell {
             && !self.restricted
             && !self.video_mode
             && settings_prefs::visualizer_enabled(&self.settings);
-        let meter_for_home = !self.full_open
+        let meter_for_home = !self.phone
+            && !self.full_open
             && !self.hidden
             && !self.restricted
             && self.tab == Tab::Home
@@ -1626,10 +1706,19 @@ impl Shell {
             scene.push_transform(s, (m.width * 0.5, m.height * 0.5), (0.0, 0.0));
         }
         if !self.onboarding.covers_app() {
-            // once the player covers everything, nothing under it is drawn at all
+            // once the player covers everything, nothing under it is drawn unless Liquid Glass lets the home page refract through;
+            // when full_open is true, disable hit/scroll recording on phone_page so Home can NEVER be scrolled or tapped behind the player!
             if m.phone {
+                // skip rendering the page behind the full player once it covers the screen to avoid 2x GPU fill & blur heat
                 if full < 0.999 || phone_player::pulled(ui) > 0.0 {
+                    let block_bg = (self.full_open && full > 0.05) || self.sheet.is_open();
+                    if block_bg {
+                        ui.set_hits_enabled(false);
+                    }
                     self.phone_page(ui, scene, text, main, &m, time);
+                    if block_bg {
+                        ui.set_hits_enabled(true);
+                    }
                 }
             } else if full < 0.999 {
                 let wp_op = settings_prefs::pref_f32(&self.settings, &["appearance", "wallpaperOpacity"], 0.42).clamp(0.05, 1.0);
@@ -1654,8 +1743,15 @@ impl Shell {
                 }
             }
             if full > 0.001 {
+                let block_player = m.phone && self.sheet.is_open();
+                if block_player {
+                    ui.set_hits_enabled(false);
+                }
                 let from = self.pill_rect.unwrap_or(Rect::new(main.right() - 480.0, main.bottom() - 66.0, 460.0, 46.0));
                 player::draw(self, ui, scene, text, m.width, m.height, full, from, time);
+                if block_player {
+                    ui.set_hits_enabled(true);
+                }
             }
             sheet::draw(self, ui, scene, text, m.width, m.height, scene.scale());
             playlist_form::draw(self, ui, scene, text, m.width, m.height, scene.scale());
@@ -1696,7 +1792,13 @@ impl Shell {
         ui.set_floating_foot(Some(phone::foot_top(self, m)));
         if !self.settings_ui.phone_covers {
             scene.push_clip(main, 0.0);
-            self.page(ui, scene, text, main, phone::GUTTER, m, time);
+            if self.settings_ui.open {
+                ui.set_hits_enabled(false);
+                self.page(ui, scene, text, main, phone::GUTTER, m, time);
+                ui.set_hits_enabled(true);
+            } else {
+                self.page(ui, scene, text, main, phone::GUTTER, m, time);
+            }
             scene.pop_clip();
         }
         settings::draw(self, ui, scene, text, m.width, m.height);
@@ -1788,6 +1890,8 @@ impl Shell {
             }
         } else if self.profiles.popout_open {
             self.profiles.popout_open = false;
+        } else if self.settings_ui.open && self.settings_ui.audio_lab_sub.is_some() {
+            self.settings_ui.audio_lab_sub = None;
         } else if self.settings_ui.open && self.phone && self.settings_ui.phone_page {
             self.settings_ui.phone_page = false;
         } else if self.settings_ui.open {
@@ -1797,6 +1901,9 @@ impl Shell {
         } else if self.sheet.step_back() {
         } else if self.video_popover != VideoPopover::None {
             self.video_popover = VideoPopover::None;
+        } else if self.full_open && self.phone && (self.lyrics_open || self.queue_open) {
+            self.lyrics_open = false;
+            self.queue_open = false;
         } else if self.lyrics_menu.is_some() {
             self.lyrics_menu = None;
         } else if self.speed_menu.is_some() {
@@ -1998,14 +2105,21 @@ impl Shell {
         if ui.clicked(id("fp-repeat")) {
             self.toggle_repeat();
         }
-        if ui.dragging(id("fp-seek")) {
+        let player_pulling = self.phone && phone_player::pulled(ui) > 0.5;
+        let seek_touch = !player_pulling
+            && ui.input.touching
+            && ui.input.raw_scroll_y().abs() < 1.5
+            && ui.rect(id("fp-seek")).is_some_and(|r| ui.input.pointer.is_some_and(|(x, y)| r.outset(8.0).contains(x, y)));
+        if ui.dragging(id("fp-seek")) || seek_touch {
             if let (Some(r), Some((x, _))) = (ui.rect(id("fp-seek")), ui.input.pointer) {
                 let at = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
                 self.fp_seek_scrub = Some(at * self.duration());
             }
         } else if let Some(target) = self.fp_seek_scrub.take() {
-            self.seek(target);
-        } else if ui.clicked(id("fp-seek")) {
+            if !player_pulling {
+                self.seek(target);
+            }
+        } else if !player_pulling && ui.clicked(id("fp-seek")) {
             if let (Some(r), Some((x, _))) = (ui.rect(id("fp-seek")), ui.input.pointer) {
                 let at = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
                 self.seek(at * self.duration());
@@ -2206,24 +2320,69 @@ impl Shell {
         }
 
         if has_route_layer {
-            let moving = route_open < 0.999;
+            let moving = route_open < 0.995;
             if moving {
-                let fallback = Rect::new(main.x + main.w * 0.5 - 90.0, main.y + main.h * 0.5 - 90.0, 180.0, 180.0);
-                let from = self.route_from.unwrap_or(fallback);
-                let lerp = |a: f32, b: f32| a + (b - a) * route_open;
-                let rect = Rect::new(lerp(from.x, main.x), lerp(from.y, main.y), lerp(from.w, main.w), lerp(from.h, main.h));
-                let radius = 16.0 * (1.0 - route_open) + 28.0 * (std::f32::consts::PI * route_open).sin();
-                let scale = (rect.w / main.w.max(1.0)).max(rect.h / main.h.max(1.0));
-                let offset = (rect.x + (rect.w - main.w * scale) * 0.5, rect.y + (rect.h - main.h * scale) * 0.5);
-                scene.push_clip(rect, radius);
-                scene.push_transform(scale, (0.0, 0.0), offset);
-                scene.push_opacity((route_open * 2.8).min(1.0));
+                let page_alpha = ((route_open - 0.12) / 0.88).clamp(0.0, 1.0);
+                let dy = (1.0 - route_open) * 18.0;
+                scene.push_opacity(page_alpha);
+                scene.push_transform(1.0, (0.0, 0.0), (0.0, dy));
             }
-            self.collection_page(ui, scene, text, main, content_x, m);
+            self.collection_page(ui, scene, text, main, content_x, m, moving);
             if moving {
-                scene.pop_opacity();
                 scene.pop_transform();
-                scene.pop_clip();
+                scene.pop_opacity();
+                // Hero cover flight: glide the playlist/mix cover smoothly from the clicked card into the collection header!
+                let active_page = self.route.as_ref().or(self.closing_route.as_ref());
+                if let Some(p) = active_page {
+                    let mobile = m.phone || main.w < 560.0;
+                    let cover_sz = if mobile { 152.0 } else { 188.0 };
+                    let raw_from = self.route_from.unwrap_or(Rect::new(
+                        main.x + main.w * 0.5 - 88.0,
+                        main.y + main.h * 0.5 - 88.0,
+                        176.0,
+                        176.0,
+                    ));
+                    // Square cover portion of the clicked card
+                    let from_side = raw_from.w.min(raw_from.h).max(44.0);
+                    let from_rect = Rect::new(raw_from.x, raw_from.y, from_side, from_side);
+                    let col_top = m.corner_top + 4.0;
+                    let left_pad = if mobile { 16.0 } else { CONTENT_X };
+                    let top_pad = if mobile { col_top.max(38.0) + 6.0 } else { col_top.max(44.0) + 12.0 };
+                    // Exact resting rect of collection-hero-art (below top_pad + 34px Back button + 18px gap)
+                    let exact_to = Rect::new(
+                        main.x + left_pad,
+                        main.y + top_pad + 34.0 + 18.0,
+                        cover_sz,
+                        cover_sz,
+                    );
+                    let to_rect = ui.rect(id("collection-hero-art")).unwrap_or(exact_to);
+                    let lerp = |a: f32, b: f32| a + (b - a) * route_open;
+                    let cur = Rect::new(
+                        lerp(from_rect.x, to_rect.x),
+                        lerp(from_rect.y, to_rect.y),
+                        lerp(from_rect.w, to_rect.w),
+                        lerp(from_rect.h, to_rect.h),
+                    );
+                    let cur_sz = cur.w.max(cur.h);
+                    let title = p.title().to_string();
+                    let cover_url = p.cover().map(str::to_string);
+                    let scale = scene.scale();
+                    let tex = cover_url.as_deref().and_then(|u| self.images.get(&self.backend, u, cur_sz, cur_sz, scale));
+                    let rad = 16.0;
+                    let flying_el = if let Some(mix_num) = crate::pages::home::daily_mix_number(&title) {
+                        crate::pages::home::daily_mix_cover(mix_num, tex, cur_sz, rad, 0.0)
+                    } else {
+                        div()
+                            .size(cur_sz, cur_sz)
+                            .radius(rad)
+                            .bg(SURFACE)
+                            .stroke(1.0, Color::WHITE.with_alpha(0.14))
+                            .shadow(14.0, 36.0, Color::BLACK.with_alpha(0.45))
+                            .clip()
+                            .child_opt(tex.map(|img| image(img).size(cur_sz, cur_sz)))
+                    };
+                    ui.render(scene, text, flying_el, cur);
+                }
             }
         }
 
@@ -2362,9 +2521,52 @@ impl Shell {
                 let playing = self.playing();
                 match self.home.update_hero(ui, main.h, self.current.as_ref(), playing, time) {
                     HeroAction::Play(song) => self.pick(song),
+                    HeroAction::StartFlow(songs, label) => {
+                        self.play_list(songs, 0);
+                        self.toast(label);
+                    }
                     HeroAction::TogglePlay => self.toggle_play(),
                     HeroAction::Open(opened) => self.open(opened, clicked_rect),
                     HeroAction::None => {}
+                }
+                // Mobile Pull-to-Refresh at the top of Home with pure Cadenza vector mark whose outer circle pulls back
+                let mut ptr_pull = 0.0_f32;
+                let mut ptr_spin_t = 0.0_f32;
+                if m.phone && self.route.is_none() && self.artist.is_none() && !self.settings_ui.open && !self.full_open {
+                    let at_top = ui.scroll_offset(id("home")) <= 1.0;
+                    let dy = ui.input.raw_scroll_y();
+                    let touching = ui.input.touching;
+                    let dt = ui.dt();
+                    let (pull_val, spin_val, trigger) = {
+                        let st: &mut (f32, f32) = ui.memory(id("home-ptr"));
+                        let mut fired = false;
+                        if touching && at_top && (dy < 0.0 || st.0 > 0.0) {
+                            st.0 = (st.0 - dy * 0.65).clamp(0.0, 96.0);
+                        } else if st.0 > 0.0 {
+                            if st.0 >= 62.0 {
+                                fired = true;
+                                st.1 = 1.0;
+                            }
+                            st.0 *= (-dt * 12.0).exp();
+                            if st.0 < 0.5 {
+                                st.0 = 0.0;
+                            }
+                        }
+                        if st.1 > 0.0 {
+                            st.1 = (st.1 - dt * 1.1).max(0.0);
+                        }
+                        (st.0, st.1, fired)
+                    };
+                    if pull_val > 0.0 || spin_val > 0.0 {
+                        ui.keep_moving();
+                    }
+                    if trigger {
+                        self.backend.home();
+                        self.backend.recommend(self.settings.hide_explicit);
+                        self.toast("Refreshing Home...".into());
+                    }
+                    ptr_pull = pull_val;
+                    ptr_spin_t = spin_val;
                 }
                 let cover = self.current.as_ref().map(|s| s.thumbnail.as_str()).or_else(|| self.home.first_cover());
                 self.home.backdrop(scene, main, time, cover.and_then(|url| self.images.grid(url)));
@@ -2373,14 +2575,27 @@ impl Shell {
                 let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                 let frame = Frame { content_x, gutter: m.gutter, width: main.w };
                 let view = self.home.view(ui, &mut covers, &frame, main.h, self.current.as_ref(), playing, time, &bands);
+                if ptr_pull > 0.5 {
+                    scene.push_transform(1.0, (0.0, 0.0), (0.0, ptr_pull * 0.55));
+                }
                 ui.render(scene, text, view, main);
+                if ptr_pull > 0.5 {
+                    scene.pop_transform();
+                }
+                if ptr_pull > 4.0 || ptr_spin_t > 0.01 {
+                    let frac = (ptr_pull / 68.0).clamp(0.0, 1.0);
+                    let alpha = frac.max(ptr_spin_t).clamp(0.0, 1.0);
+                    let cx = main.x + main.w * 0.5;
+                    let cy = main.y + m.safe_top + 18.0 + ptr_pull * 0.28;
+                    draw_cadenza_ptr_mark(scene, cx, cy, 16.0, frac, ptr_spin_t, time, alpha);
+                }
                 let picks = covers.take();
                 self.follow(picks, ui, clicked_rect);
             }
             Tab::Library => {
                 let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                 let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                let (view, action) = self.library.view(ui, &mut covers, &frame);
+                let (view, action) = self.library.view(ui, &mut covers, &frame, self.downloaded_ids.len());
                 ui.render(scene, text, view, main);
                 let picks = covers.take();
                 match action {
@@ -2490,7 +2705,8 @@ impl Shell {
                 let (actions, picks) = {
                     let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                     let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                    let (view, actions) = self.search.view(ui, &mut covers, &frame, &history, self.library.snapshot(), &self.local.tracks, hide_explicit, m.corner_top + 40.0);
+                    let search_top = if m.phone { m.safe_top + 6.0 } else { m.corner_top + 40.0 };
+                    let (view, actions) = self.search.view(ui, &mut covers, &frame, &history, self.library.snapshot(), &self.local.tracks, hide_explicit, search_top);
                     ui.render(scene, text, view, main);
                     (actions, covers.take())
                 };
@@ -2543,7 +2759,8 @@ impl Shell {
     }
 
     // an album or playlist page with the cover's own colour fading in behind it, the way the phone's detail pages tint
-    fn collection_page(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, main: Rect, _content_x: f32, m: &Metrics) {
+    #[allow(clippy::too_many_arguments)]
+    fn collection_page(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, main: Rect, _content_x: f32, m: &Metrics, hide_hero_cover: bool) {
         let scale = scene.scale();
         let is_closing = self.route.is_none();
         let Some(mut page) = (if is_closing { self.closing_route.take() } else { self.route.take() }) else { return };
@@ -2577,6 +2794,8 @@ impl Shell {
                 &drag,
                 snap_ref.as_ref(),
                 &local_tracks,
+                &self.downloaded_ids,
+                hide_hero_cover,
             );
             ui.render(scene, text, view, main);
             page.top_fade(scene, main, theme);
@@ -2616,6 +2835,16 @@ impl Shell {
                 if let Some(song) = songs.get(i).cloned() {
                     sheet::open_listed(self, song, &reload, id_at("collection-more", i), if at_pointer { ui.input.pointer } else { None });
                 }
+            }
+            Action::DownloadPlaylist => {
+                let hq = settings_prefs::high_quality_stream(&self.settings);
+                self.backend.download_playlist(songs, playlist_title, hq);
+            }
+            Action::RemovePlaylistDownloads => {
+                self.backend.remove_playlist_downloads(songs, playlist_title);
+            }
+            Action::GripHint => {
+                self.toast("Drag the 3-bar handle up or down to reorder tracks.".into());
             }
             Action::AddSong(song) => {
                 if let CollectionId::Playlist(pid) = &reload {
@@ -2676,11 +2905,12 @@ impl Shell {
 // Lightweight ambient floating particles rendered across the workspace (Stardust / Embers / Aurora)
 fn draw_ambient_particles(scene: &mut Scene, area: Rect, time: f32, style: &str) {
     let acc = crate::theme::accent();
-    let count = match style {
+    let base_count = match style {
         "aurora" => 16,
         "embers" => 26,
         _ => 30,
     };
+    let count = if crate::system::MOBILE { (base_count / 2).max(8) } else { base_count };
     for i in 0..count {
         let f = i as f32;
         let h1 = ((f * 12.9898 + 0.7).sin() * 43758.5453).fract().abs();
@@ -2746,5 +2976,36 @@ fn draw_ambient_particles(scene: &mut Scene, area: Rect, time: f32, style: &str)
                 scene.fill(Rect::new(px - sz * 0.5, py - sz * 0.5, sz, sz), sz * 0.5, col.with_alpha(0.30 * twinkle));
             }
         }
+    }
+}
+
+// Pure Cadenza vector pull-to-refresh emblem (no box/border): 3 vertical center bars + outer circle arc that pulls back as you drag down
+fn draw_cadenza_ptr_mark(scene: &mut Scene, cx: f32, cy: f32, r: f32, pull_frac: f32, spin_t: f32, time: f32, alpha: f32) {
+    let acc = crate::theme::accent();
+    let fg = Color::WHITE.lerp(acc, 0.35 + 0.45 * pull_frac).with_alpha(alpha);
+    // Outer circle arc: pulls back proportionally as pull_frac increases, spins smoothly while refreshing
+    let arc_sweep = if spin_t > 0.01 {
+        std::f32::consts::TAU * 0.72
+    } else {
+        std::f32::consts::TAU * (0.88 - 0.58 * pull_frac).clamp(0.24, 0.88)
+    };
+    let start_angle = if spin_t > 0.01 {
+        time * 6.5
+    } else {
+        -std::f32::consts::FRAC_PI_2 - pull_frac * 2.2
+    };
+    let segs = 36;
+    let stroke_w = 2.6;
+    for i in 0..=segs {
+        let a = start_angle + (i as f32 / segs as f32) * arc_sweep;
+        let px = cx + a.cos() * r;
+        let py = cy + a.sin() * r;
+        scene.fill(Rect::new(px - stroke_w * 0.5, py - stroke_w * 0.5, stroke_w, stroke_w), stroke_w * 0.5, fg);
+    }
+    // 3 crisp vertical acoustic bars in the center (no box)
+    let bars: [(f32, f32); 3] = [(-5.0, 7.0), (0.0, 12.5), (5.0, 8.5)];
+    for (dx, h) in bars {
+        let bh = h * (0.65 + 0.35 * pull_frac.max(spin_t));
+        scene.fill(Rect::new(cx + dx - 1.3, cy - bh * 0.5, 2.6, bh), 1.3, fg);
     }
 }

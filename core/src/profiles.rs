@@ -60,10 +60,24 @@ pub enum Check {
 
 // the folder every profile lives under, and the first one's data stays right here so nothing moves for people upgrading
 pub fn base_dir() -> PathBuf {
-    let folder = if std::env::var("MOCHY_TOUR_DIR").is_ok() { "Mochy-tour" } else { "Mochy" };
+    static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let tour = std::env::var("MOCHY_TOUR_DIR").is_ok() || std::env::var("CADENZA_TOUR_DIR").is_ok();
+    let folder = if tour { "Cadenza-tour" } else { "Cadenza" };
+    let legacy_folder = if tour { "Mochy-tour" } else { "Mochy" };
     // android has no shared data folder, so the app hands over its own private one
-    let root = std::env::var_os("MOCHY_DATA_DIR").map(PathBuf::from).or_else(dirs::data_dir);
-    root.unwrap_or_else(|| PathBuf::from(".")).join(folder)
+    let root = std::env::var_os("CADENZA_DATA_DIR")
+        .or_else(|| std::env::var_os("MOCHY_DATA_DIR"))
+        .map(PathBuf::from)
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let target = root.join(folder);
+    MIGRATED.get_or_init(|| {
+        let legacy = root.join(legacy_folder);
+        if !target.exists() && legacy.exists() {
+            let _ = fs::rename(&legacy, &target);
+        }
+    });
+    target
 }
 
 fn registry_path() -> PathBuf {

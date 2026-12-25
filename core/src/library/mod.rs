@@ -1575,6 +1575,10 @@ impl Library {
     ) -> LibrarySnapshot {
         let mut store = self.data.write().await;
         for cp in cloud_playlists {
+            if cp.deleted_at.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                store.playlists.retain(|p| p.id != cp.id);
+                continue;
+            }
             let mut song_ids = Vec::with_capacity(cp.songs_json.len());
             for s in &cp.songs_json {
                 Self::upsert_song(&mut store, s);
@@ -1600,12 +1604,50 @@ impl Library {
             }
         }
         for cl in cloud_liked {
+            if cl.deleted_at.as_deref().is_some_and(|d| !d.trim().is_empty()) {
+                if let Some(entry) = store.songs.get_mut(&cl.song_id) {
+                    entry.liked_at = None;
+                }
+                continue;
+            }
             let entry = Self::upsert_song(&mut store, &cl.song_json);
             if entry.liked_at.is_none() {
                 entry.liked_at = Some(if cl.liked_at > 0 { cl.liked_at } else { Self::now_ms() });
             }
         }
         self.save(&store).await;
+        drop(store);
+        self.snapshot().await
+    }
+
+    pub async fn merge_cloud_history(
+        &self,
+        events: Vec<crate::supabase::CloudListenEvent>,
+    ) -> LibrarySnapshot {
+        let mut store = self.data.write().await;
+        let mut have: HashSet<(String, i64)> =
+            store.events.iter().map(|e| (e.song_id.clone(), e.played_at)).collect();
+        let mut changed = false;
+        for ev in events {
+            if ev.song_id.is_empty() || !have.insert((ev.song_id.clone(), ev.played_at)) {
+                continue;
+            }
+            let entry = Self::upsert_song(&mut store, &ev.song_json);
+            entry.play_count += 1;
+            if entry.last_played_at.map(|t| t < ev.played_at).unwrap_or(true) {
+                entry.last_played_at = Some(ev.played_at);
+            }
+            store.events.push(PlayEvent {
+                song_id: ev.song_id,
+                played_at: ev.played_at,
+                play_time: (ev.duration_secs.max(1)) * 1000,
+            });
+            changed = true;
+        }
+        if changed {
+            store.events.sort_by_key(|e| e.played_at);
+            self.save(&store).await;
+        }
         drop(store);
         self.snapshot().await
     }

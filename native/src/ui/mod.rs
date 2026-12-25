@@ -144,6 +144,10 @@ pub struct Ui {
     time: f32,
     dt: f32,
     moving: bool,
+    // temporarily off while a translucent modal or full player covers the background
+    hits_enabled: bool,
+    // true while dragging or dropping a reorder grip so touch fling doesn't jump the list
+    pub reordering: bool,
 }
 
 impl Default for Ui {
@@ -182,7 +186,14 @@ impl Ui {
             time: 0.0,
             dt: 1.0 / 60.0,
             moving: false,
+            hits_enabled: true,
+            reordering: false,
         }
+    }
+
+    // temporarily disables hit & scroll recording for background layers rendered behind translucent modals/Liquid Glass
+    pub fn set_hits_enabled(&mut self, on: bool) {
+        self.hits_enabled = on;
     }
 
     // reads the pointer against last frame's boxes, so whatever was drawn on top decides hover and clicks
@@ -191,6 +202,7 @@ impl Ui {
         self.time = time;
         self.dt = dt;
         self.moving = false;
+        self.reordering = false;
         let pointer = self.input.pointer;
         let under = |scroll: Option<Axis>| -> Option<Id> {
             let (x, y) = pointer?;
@@ -372,7 +384,7 @@ impl Ui {
 
     // focus, selection edits and enter for a one line text field, giving back whether it changed and whether it was submitted
     pub fn edit_text(&mut self, id: Id, value: &mut String, max_len: usize, digits_only: bool) -> (bool, bool) {
-        if self.active == Some(id) && self.input.pressed {
+        if (self.active == Some(id) && self.input.pressed) || self.clicked == Some(id) {
             self.focused = Some(id);
             self.selected_text = None;
         }
@@ -586,7 +598,12 @@ impl Ui {
 
     pub fn render(&mut self, scene: &mut Scene, text: &mut TextSystem, root: El<'_>, rect: Rect) {
         let mut painter = Painter { scene, text, icons: &self.icons };
-        self.engine.run(root, rect, &mut painter, &mut self.next_hits, &mut self.scrolls);
+        if self.hits_enabled {
+            self.engine.run(root, rect, &mut painter, &mut self.next_hits, &mut self.scrolls);
+        } else {
+            let mut discarded = Vec::new();
+            self.engine.run(root, rect, &mut painter, &mut discarded, &mut self.scrolls);
+        }
     }
 
     // true while something is still moving and needs another frame

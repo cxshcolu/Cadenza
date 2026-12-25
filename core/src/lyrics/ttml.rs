@@ -151,9 +151,33 @@ impl TTMLParser {
         let start = Self::attribute(span, "begin")
             .map(|b| Self::time(&b))
             .unwrap_or(parent_start);
+        let span_end = Self::attribute(span, "end").map(|e| Self::time(&e));
         let mut spans = Vec::new();
         let children: Vec<Node> = span.children().collect();
         for (index, node) in children.iter().enumerate() {
+            if node.is_text() {
+                let raw = node.text().unwrap_or("");
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let next_begin = children
+                        .get(index + 1)
+                        .and_then(|n| Self::attribute(*n, "begin"))
+                        .map(|b| Self::time(&b));
+                    let t_start = spans
+                        .last()
+                        .map(|s: &Span| s.end)
+                        .unwrap_or(start);
+                    let t_end = next_begin.or(span_end).unwrap_or(t_start + 0.35).max(t_start + 0.05);
+                    let space_after = raw.ends_with(char::is_whitespace);
+                    spans.push(Span {
+                        text: trimmed.to_string(),
+                        start: t_start,
+                        end: t_end,
+                        space_after,
+                    });
+                }
+                continue;
+            }
             if !node.is_element() || node.tag_name().name() != "span" {
                 continue;
             }

@@ -318,20 +318,347 @@ fn apply_changes(shell: &mut Shell, ui: &Ui, mut dirty: bool, reset: bool) {
     }
 }
 
-// on a phone settings fill the screen under the tabs, the categories first and a category's page after a tap
+// on a phone settings fill the screen under the tabs, using Vitro Liquid Glass when enabled so the live page refracts behind it
 fn draw_phone(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32) {
+    // full-screen hit blocker behind Settings so swiping in Settings NEVER scrolls Home underneath
+    ui.render(scene, text_system, div().id(id("sp-phone-blocker")).w_full().h_full(), Rect::new(0.0, 0.0, w, h));
     let (mut dirty, mut reset) = (false, false);
-    let top = shell.insets.top + 10.0;
-    let body = if shell.settings_ui.phone_page {
-        let back = back_button(ui, id("sp-phone-back"), "Settings");
-        build_right_pane(shell, ui, &mut dirty, &mut reset, (top, 18.0, 40.0, 18.0), Some(back))
-    } else {
-        build_sidebar(shell, ui, w, (top + 6.0, 18.0, 0.0, 18.0))
+    let top = shell.insets.top + 8.0;
+    let anim = animations_enabled(&shell.settings);
+
+    // Unified phone settings navigation transition: animates EVERY push, pop, back-to-home, and sub-page change
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct NavKey {
+        page: bool,
+        cat: usize,
+        audio_sub: Option<&'static str>,
+        int_sub: Option<&'static str>,
+    }
+    impl Default for NavKey {
+        fn default() -> Self {
+            Self { page: false, cat: usize::MAX, audio_sub: None, int_sub: None }
+        }
+    }
+    let cur_key = NavKey {
+        page: shell.settings_ui.phone_page,
+        cat: shell.settings_ui.category as usize,
+        audio_sub: shell.settings_ui.audio_lab_sub,
+        int_sub: shell.settings_ui.integrations.sub,
     };
+    let now_t = ui.time();
+    let (nav_e, nav_dir) = {
+        let mem: &mut (NavKey, f32, f32, bool) = ui.memory(id("sp-phone-nav-anim")); // (last_key, changed_at, dir, initialized)
+        if !mem.3 {
+            mem.0 = cur_key;
+            mem.1 = now_t - 10.0;
+            mem.2 = 1.0;
+            mem.3 = true;
+        } else if mem.0 != cur_key {
+            let dir = if !mem.0.page && cur_key.page {
+                1.0 // entering category from Settings home
+            } else if mem.0.page && !cur_key.page {
+                -1.0 // returning to Settings home
+            } else if (mem.0.audio_sub.is_none() && cur_key.audio_sub.is_some())
+                || (mem.0.int_sub.is_none() && cur_key.int_sub.is_some())
+            {
+                1.0 // drilling into sub-page
+            } else if (mem.0.audio_sub.is_some() && cur_key.audio_sub.is_none())
+                || (mem.0.int_sub.is_some() && cur_key.int_sub.is_none())
+            {
+                -1.0 // going back from sub-page
+            } else {
+                shell.settings_ui.view_slide_dir
+            };
+            mem.0 = cur_key;
+            mem.1 = now_t;
+            mem.2 = dir;
+        }
+        let age = (now_t - mem.1).max(0.0);
+        let dir = mem.2;
+        let t = if anim { (age / 0.26).clamp(0.0, 1.0) } else { 1.0 };
+        if t < 0.999 {
+            ui.keep_moving();
+        }
+        (crate::ui::Curve::Ios.at(t), dir)
+    };
+
+    // set_floating_foot already clears the floating mini-player + bottom nav pill, so keep bottom pad clean (24px)
+    let raw_body = if shell.settings_ui.phone_page {
+        let back = back_button(ui, id("sp-phone-back"), "Settings");
+        build_right_pane(shell, ui, &mut dirty, &mut reset, (top, 16.0, 24.0, 16.0), Some(back))
+    } else {
+        build_phone_settings_home(shell, ui, (top, 16.0, 24.0, 16.0))
+    };
+    let slide_x = 30.0 * nav_dir * (1.0 - nav_e);
+    let body = div()
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .opacity(0.12 + 0.88 * nav_e)
+        .offset(slide_x, 0.0)
+        .child(raw_body);
     apply_changes(shell, ui, dirty, reset);
-    let page = col().id(id("sp-card")).w_full().h_full().bg(Color::BLACK).opacity(open).offset(0.0, 24.0 * (1.0 - open)).child(body);
+    let liquid = super::settings_prefs::liquid_glass_enabled(&shell.settings);
+    let mut page = col().id(id("sp-card")).w_full().h_full();
+    if liquid {
+        page = page
+            .glass(crate::theme::liquid_blur().min(16.0), crate::theme::liquid_sat())
+            .bg(Color::hex(0x0b0e16).with_alpha(0.74));
+    } else {
+        page = page.bg(Color::hex(0x0b0d12));
+    }
+    let page = page.opacity(open).offset(0.0, 24.0 * (1.0 - open)).child(body);
     ui.render(scene, text_system, page, Rect::new(0.0, 0.0, w, h));
-    shell.settings_ui.phone_covers = open >= 0.999;
+    shell.settings_ui.phone_covers = open >= 0.999 && !liquid;
+}
+
+// Reworked native mobile Settings home screen: large header + 5-tap Experimental unlock + Profile hero card + grouped Vitro Liquid Glass cards
+fn build_phone_settings_home<'a>(shell: &mut Shell, ui: &mut Ui, pad: (f32, f32, f32, f32)) -> El<'a> {
+    let accent = crate::theme::accent();
+
+    // Secret 5-tap unlock on the Cadenza logo / "Settings" title to reveal the Experimental tab
+    if ui.clicked(id("sp-phone-secret")) {
+        let now = ui.time();
+        if now - shell.settings_ui.exp_tap_at > 2.2 {
+            shell.settings_ui.exp_tap_count = 0;
+        }
+        shell.settings_ui.exp_tap_count += 1;
+        shell.settings_ui.exp_tap_at = now;
+        if shell.settings_ui.exp_tap_count >= 5 {
+            shell.settings_ui.exp_tap_count = 0;
+            let was = super::settings_prefs::experimental_unlocked(&shell.settings);
+            let next = !was;
+            set_pref(&mut shell.settings, &["experimental", "unlocked"], json!(next));
+            shell.backend.update_settings(shell.settings.clone());
+            if next {
+                shell.settings_ui.category = Category::Experimental;
+                shell.settings_ui.phone_page = true;
+                shell.toast("Experimental unlocked.".into());
+            } else {
+                shell.toast("Experimental hidden.".into());
+            }
+        }
+    }
+
+    if ui.clicked(id("sp-phone-profile-hero")) {
+        shell.settings_ui.category = Category::Profiles;
+        shell.settings_ui.phone_page = true;
+    }
+
+    let (search_el, _, _) = text_field(
+        ui,
+        id("sp-search"),
+        &mut shell.settings_ui.search,
+        TextFieldOpts {
+            placeholder: "Search settings…",
+            max_len: 48,
+            icon: Some("search"),
+            clearable: true,
+            height: 40.0,
+            radius: 12.0,
+            px: 13.0,
+            icon_size: 14.5,
+            font_size: 13.5,
+            bg: Some(Color::WHITE.with_alpha(0.07)),
+            ..TextFieldOpts::default()
+        },
+    );
+
+    let head = row()
+        .id(id("sp-phone-secret"))
+        .self_start()
+        .no_shrink()
+        .gap(10.0)
+        .align_center()
+        .pad(4.0, 10.0, 4.0, 2.0)
+        .radius(12.0)
+        .child(
+            row()
+                .size(32.0, 32.0)
+                .radius(10.0)
+                .center()
+                .bg(accent.with_alpha(0.16))
+                .child(icon("cadenza", 18.0, accent)),
+        )
+        .child(text("Settings", bold(26.0, TEXT).tracking(-0.03)));
+
+    let mut scroll = col()
+        .scroll_y(id("sp-phone-home-scroll"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pad(pad.0, pad.1, pad.2, pad.3)
+        .gap(14.0)
+        .child(head)
+        .child(div().w_full().no_shrink().child(search_el));
+
+    let query = shell.settings_ui.search.trim();
+    if !query.is_empty() {
+        let exp_unlocked = super::settings_prefs::experimental_unlocked(&shell.settings);
+        let hits: Vec<_> = search_matches(query)
+            .into_iter()
+            .filter(|h| exp_unlocked || h.cat != Category::Experimental)
+            .collect();
+        if hits.is_empty() {
+            scroll = scroll.child(text("No matching settings found.", font(13.5, TEXT_SECONDARY)).margin(8.0, 0.0, 0.0, 4.0));
+        } else {
+            let mut results_card = card_group();
+            for (idx, hit) in hits.into_iter().enumerate() {
+                if idx > 0 {
+                    results_card = results_card.child(row_divider());
+                }
+                let me = id_at("sp-hit", idx);
+                let h = hover(ui, me);
+                results_card = results_card.child(
+                    row()
+                        .id(me)
+                        .w_full()
+                        .min_h(52.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .gap(12.0)
+                        .align_center()
+                        .bg(Color::WHITE.with_alpha(0.05 * h))
+                        .child(light_badge(hit.cat.icon()))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(text(hit.title, bold(14.0, TEXT).lines(1)))
+                                .child(text(hit.cat.label(), font(11.5, TEXT_SECONDARY).lines(1))),
+                        )
+                        .child(icon("chevron", 13.0, Color::WHITE.with_alpha(0.38))),
+                );
+            }
+            scroll = scroll.child(results_card);
+        }
+        return scroll;
+    }
+
+    // Profile Hero Card at the top of mobile Settings
+    let prof_name = {
+        let n = super::settings_prefs::profile_name(&shell.settings);
+        if n.is_empty() { "Listener".to_string() } else { n }
+    };
+    let initial = prof_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "C".into());
+    let cid = super::settings_prefs::active_cadenza_id(&shell.settings);
+    let id_badge = if !cid.is_empty() {
+        format!("Cadenza ID · {cid}")
+    } else {
+        "Guest profile · Tap to manage".to_string()
+    };
+    let hero_h = hover(ui, id("sp-phone-profile-hero"));
+    let profile_hero = card_group().child(
+        row()
+            .id(id("sp-phone-profile-hero"))
+            .w_full()
+            .px(14.0)
+            .py(14.0)
+            .gap(13.0)
+            .align_center()
+            .bg(Color::WHITE.with_alpha(0.04 * hero_h))
+            .child(
+                row()
+                    .size(46.0, 46.0)
+                    .radius(14.0)
+                    .center()
+                    .no_shrink()
+                    .bg(accent.with_alpha(0.20))
+                    .stroke(1.0, accent.with_alpha(0.45))
+                    .child(text(initial, bold(19.0, accent))),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(text(prof_name, bold(16.0, TEXT).lines(1)))
+                    .child(text(id_badge, font(12.0, TEXT_SECONDARY).lines(1))),
+            )
+            .child(icon("chevron", 14.0, Color::WHITE.with_alpha(0.42))),
+    );
+    scroll = scroll.child(profile_hero);
+
+    let exp_unlocked = super::settings_prefs::experimental_unlocked(&shell.settings);
+    let lg_on = super::settings_prefs::liquid_glass_enabled(&shell.settings);
+    let style_lbl = if square_player(&shell.settings) { "Studio Square" } else { "Edge to edge" };
+    let t_mode = pref_str(&shell.settings, &["playback", "transition"], "gapless");
+    let t_lbl = match t_mode {
+        "crossfade" => "Crossfade",
+        "quick" => "Quick Mix",
+        "smooth" => "Smooth Fade",
+        "vinyl" => "Vinyl Cut",
+        _ => "Gapless",
+    };
+
+    let sub_for = |cat: Category| -> &'static str {
+        match cat {
+            Category::Appearance => if lg_on { "Theme, Liquid Glass & performance" } else { "Theme, accent & performance" },
+            Category::NowPlaying => style_lbl,
+            Category::Experimental => "Welcome setup & lab previews",
+            Category::AudioLab => "Equalizer, Reverb, Speed & 8D",
+            Category::Playback => t_lbl,
+            Category::Behavior => "Language & content filters",
+            Category::Integrations => "Spotify import & connected apps",
+            Category::Advanced => "Updates, recommendations & lyrics",
+            Category::Storage => "Cache & JSON library backups",
+            Category::Telemetry => "Privacy & recommendation signals",
+            _ => "",
+        }
+    };
+
+    const AP_BASE: &[Category] = &[Category::Appearance, Category::NowPlaying];
+    const AP_EXP: &[Category] = &[Category::Appearance, Category::NowPlaying, Category::Experimental];
+    let groups: &[(&str, &[Category])] = &[
+        ("APPEARANCE & PLAYER", if exp_unlocked { AP_EXP } else { AP_BASE }),
+        ("AUDIO", &[Category::AudioLab, Category::Playback]),
+        ("GENERAL & INTEGRATIONS", &[Category::Behavior, Category::Integrations, Category::Advanced]),
+        ("DATA & PRIVACY", &[Category::Storage, Category::Telemetry]),
+    ];
+
+    for (title, cats) in groups {
+        let mut grp = card_group();
+        for (ci, cat) in cats.iter().enumerate() {
+            if ci > 0 {
+                grp = grp.child(row_divider());
+            }
+            let idx = Category::ALL.iter().position(|c| c == cat).unwrap_or(0);
+            let me = id_at("sp-cat", idx);
+            let h = hover(ui, me);
+            let sub_txt = sub_for(*cat);
+            grp = grp.child(
+                row()
+                    .id(me)
+                    .w_full()
+                    .min_h(56.0)
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(13.0)
+                    .align_center()
+                    .bg(Color::WHITE.with_alpha(0.05 * h))
+                    .child(light_badge(cat.icon()))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(cat.label(), bold(14.5, TEXT).lines(1)))
+                            .child_if(!sub_txt.is_empty(), || text(sub_txt, font(11.5, TEXT_SECONDARY).lines(1))),
+                    )
+                    .child(icon("chevron", 13.5, Color::WHITE.with_alpha(0.38))),
+            );
+        }
+        scroll = scroll.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text(*title, bold(11.0, Color::WHITE.with_alpha(0.45)).tracking(0.08)).margin(2.0, 0.0, 0.0, 6.0))
+                .child(grp),
+        );
+    }
+
+    scroll
 }
 
 fn build_top_chrome<'a>(
@@ -628,15 +955,18 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, pad: (f32, f32,
             }
         }
     } else {
-        // organized preference groups (Now Playing under Appearance; Experimental hidden until unlocked)
+        // organized preference groups (Local desktop folder picker hidden on phone; Experimental hidden until unlocked)
         let exp_unlocked = super::settings_prefs::experimental_unlocked(&shell.settings);
         const AP_BASE: &[Category] = &[Category::Appearance, Category::NowPlaying];
         const AP_EXP: &[Category] = &[Category::Appearance, Category::NowPlaying, Category::Experimental];
+        let ap_cats = if exp_unlocked { AP_EXP } else { AP_BASE };
+        const LIB_DESKTOP: &[Category] = &[Category::Local, Category::Storage, Category::Telemetry];
+        const LIB_PHONE: &[Category] = &[Category::Storage, Category::Telemetry];
         let groups: &[(&str, &[Category])] = &[
             ("ACCOUNT & SYSTEM", &[Category::Advanced, Category::Behavior, Category::Integrations, Category::Profiles]),
-            ("APPEARANCE", if exp_unlocked { AP_EXP } else { AP_BASE }),
+            ("APPEARANCE", ap_cats),
             ("AUDIO", &[Category::AudioLab, Category::Playback]),
-            ("LIBRARY & DATA", &[Category::Local, Category::Storage, Category::Telemetry]),
+            ("LIBRARY & DATA", if shell.phone { LIB_PHONE } else { LIB_DESKTOP }),
         ];
         for (gi, (label, cats)) in groups.iter().enumerate() {
             list = list.child(
@@ -705,17 +1035,42 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, pad: (f32, f32,
 
 fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_defaults: &mut bool, pad: (f32, f32, f32, f32), head: Option<El<'a>>) -> El<'a> {
     let view = (shell.settings_ui.category, shell.settings_ui.audio_lab_sub);
-    if view != shell.settings_ui.last_view {
+    let int_sub = shell.settings_ui.integrations.sub;
+    let now_t = ui.time();
+    let (e, slide_dir) = if shell.phone {
+        // draw_phone owns the unified slide transition for every push/pop/back on mobile
         shell.settings_ui.last_view = view;
-        shell.settings_ui.view_changed_at = ui.time();
-    }
-    let anim = animations_enabled(&shell.settings);
-    let age = (ui.time() - shell.settings_ui.view_changed_at).max(0.0);
-    let t = if anim { (age / 0.20).clamp(0.0, 1.0) } else { 1.0 };
-    if t < 0.999 {
-        ui.keep_moving();
-    }
-    let e = crate::ui::Curve::Ease.at(t);
+        (1.0, 1.0)
+    } else {
+        let anim = animations_enabled(&shell.settings);
+        let mem: &mut ((usize, Option<&'static str>, Option<&'static str>), f32, f32, bool) = ui.memory(id("sp-desk-nav-anim"));
+        let cur = (view.0 as usize, view.1, int_sub);
+        if !mem.3 {
+            mem.0 = cur;
+            mem.1 = now_t - 10.0;
+            mem.2 = 1.0;
+            mem.3 = true;
+        } else if mem.0 != cur {
+            let dir = if (mem.0 .1.is_none() && cur.1.is_some()) || (mem.0 .2.is_none() && cur.2.is_some()) {
+                1.0
+            } else if (mem.0 .1.is_some() && cur.1.is_none()) || (mem.0 .2.is_some() && cur.2.is_none()) {
+                -1.0
+            } else {
+                shell.settings_ui.view_slide_dir
+            };
+            mem.0 = cur;
+            mem.1 = now_t;
+            mem.2 = dir;
+        }
+        shell.settings_ui.last_view = view;
+        let age = (now_t - mem.1).max(0.0);
+        let dir = mem.2;
+        let t = if anim { (age / 0.24).clamp(0.0, 1.0) } else { 1.0 };
+        if t < 0.999 {
+            ui.keep_moving();
+        }
+        (crate::ui::Curve::Ios.at(t), dir)
+    };
 
     let scroll_id = id_at("sp-pane", shell.settings_ui.category as usize);
     let body = match shell.settings_ui.category {
@@ -742,8 +1097,8 @@ fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_
             .child(body),
         None => body,
     };
-    let slide_x = 18.0 * shell.settings_ui.view_slide_dir * (1.0 - e);
-    let animated = div().w_full().opacity(e).offset(slide_x, 0.0).child(body);
+    let slide_x = 22.0 * slide_dir * (1.0 - e);
+    let animated = div().w_full().opacity(0.15 + 0.85 * e).offset(slide_x, 0.0).child(body);
     col().scroll_y(scroll_id).grow(1.0).w_full().min_w(0.0).min_h(0.0).pad(pad.0, pad.1, pad.2, pad.3).child_opt(head).child(animated)
 }
 
@@ -1090,7 +1445,7 @@ fn lab_hub_card<'a>(
 
 fn render_speed_vibe<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let rate = super::settings_prefs::playback_speed(&shell.settings);
-    let rev_on = pref_bool(&shell.settings, &["audioLab", "fx", "reverb", "enabled"], false);
+    let rev_on = pref_bool(&shell.settings, &["audioLab", "reverb", "enabled"], false);
     let acc = crate::theme::accent();
 
     // Presets: (key, title, subtitle, speed_rate, enable_reverb, reverb_preset_id, reverb_mix)
@@ -1109,12 +1464,12 @@ fn render_speed_vibe<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         let me = id_at("alab-speed-preset", i);
         if ui.clicked(me) {
             set_pref(&mut shell.settings, &["audioLab", "speed", "rate"], json!(*target_rate));
-            set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(*want_rev));
+            set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(*want_rev));
             if *want_rev {
                 if let Some(preset) = REVERB_PRESETS.iter().find(|p| p.id == *rev_preset) {
                     apply_reverb_preset(&mut shell.settings, preset);
                 }
-                set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "mix"], json!(*rev_mix));
+                set_pref(&mut shell.settings, &["audioLab", "reverb", "mix"], json!(*rev_mix));
             }
             *dirty = true;
         }
@@ -1168,14 +1523,14 @@ fn render_speed_vibe<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         rev_on,
     );
     if flip_rev {
-        set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(!rev_on));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(!rev_on));
         *dirty = true;
     }
 
     let reset_id = id("alab-speed-reset");
     if ui.clicked(reset_id) {
         set_pref(&mut shell.settings, &["audioLab", "speed", "rate"], json!(1.0));
-        set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(false));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(false));
         *dirty = true;
     }
 
@@ -1295,6 +1650,92 @@ fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
         *dirty = true;
     }
 
+    // Integrated Reverb sound & controls inside Equalizer (works on both Desktop & Mobile)
+    let fx = build_fx_settings(&shell.settings);
+    let rev = fx.reverb;
+    let (rev_master, flip_rev_master) = toggle_row(ui, id("eq-rev-on"), Some("sparkles"), "Enable reverb", rev.enabled);
+    if flip_rev_master {
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(!rev.enabled));
+        *dirty = true;
+    }
+    let mut rev_presets = row().w_full().wrap().gap(7.0).px(14.0).py(10.0);
+    for (idx, preset) in REVERB_PRESETS.iter().enumerate() {
+        let me = id_at("eq-rev-pre", idx);
+        if ui.clicked(me) {
+            set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(true));
+            apply_reverb_preset(&mut shell.settings, preset);
+            *dirty = true;
+        }
+        let active = rev.enabled && rev.preset_id == preset.id;
+        let h = hover(ui, me);
+        rev_presets = rev_presets.child(
+            row()
+                .id(me)
+                .px(12.0)
+                .py(6.0)
+                .radius(10.0)
+                .bg(if active { crate::theme::accent() } else { Color::WHITE.with_alpha(0.09 + 0.07 * h) })
+                .child(text(preset.name, bold(12.0, if active { crate::theme::BG } else { TEXT }))),
+        );
+    }
+    let (rev_mix_row, rev_mix_ch) = slider_row(
+        ui,
+        id("eq-rev-mix"),
+        "Reverb mix",
+        format!("{}%", (rev.mix * 100.0).round() as i32),
+        rev.mix,
+        0.0,
+        1.0,
+        0.01,
+    );
+    if let Some(v) = rev_mix_ch {
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "mix"], json!(v));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "presetId"], json!("custom"));
+        *dirty = true;
+    }
+    let (rev_room_row, rev_room_ch) = slider_row(
+        ui,
+        id("eq-rev-room"),
+        "Room size",
+        format!("{}%", (rev.room_size * 100.0).round() as i32),
+        rev.room_size,
+        0.1,
+        1.0,
+        0.01,
+    );
+    if let Some(v) = rev_room_ch {
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "roomSize"], json!(v));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "presetId"], json!("custom"));
+        *dirty = true;
+    }
+    let (rev_damp_row, rev_damp_ch) = slider_row(
+        ui,
+        id("eq-rev-damp"),
+        "Damping",
+        format!("{}%", (rev.damping * 100.0).round() as i32),
+        rev.damping,
+        0.0,
+        1.0,
+        0.01,
+    );
+    if let Some(v) = rev_damp_ch {
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "damping"], json!(v));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "presetId"], json!("custom"));
+        *dirty = true;
+    }
+    let mut reverb_card = card_group().child(rev_master);
+    if rev.enabled {
+        reverb_card = reverb_card
+            .child(row_divider())
+            .child(rev_presets)
+            .child(row_divider())
+            .child(rev_mix_row)
+            .child(row_divider())
+            .child(rev_room_row)
+            .child(row_divider())
+            .child(rev_damp_row);
+    }
+
     col()
         .w_full()
         .child(back_button(ui, id("alab-back"), "Audio Lab"))
@@ -1303,6 +1744,8 @@ fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
         .child(presets_row)
         .child(graph.margin(0.0, 0.0, 12.0, 0.0))
         .child(bands_card)
+        .child(section_title("Reverb"))
+        .child(reverb_card)
         .child(section_title("Headroom"))
         .child(card_group().child(auto_row).child(row_divider()).child(pre_row))
         .child(row().margin(12.0, 0.0, 0.0, 0.0).child(action_pill(ui, id("eq-reset"), "Reset to Flat", false, false)))
@@ -1404,6 +1847,11 @@ fn render_reverb<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a>
 fn render_eight_d<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let fx = build_fx_settings(&shell.settings);
     let d8 = fx.eight_d;
+    let playing = !shell.player.paused();
+    if d8.enabled && playing {
+        ui.keep_moving();
+    }
+    let acc = crate::theme::accent();
 
     let (master_row, flip_master) = toggle_row(ui, id("8d-master"), Some("swap"), "Enable 8D audio", d8.enabled);
     if flip_master {
@@ -1440,11 +1888,61 @@ fn render_eight_d<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a
         *dirty = true;
     }
 
+    let phase = if d8.enabled && playing {
+        ui.time() * d8.rotation_speed_hz * std::f32::consts::TAU
+    } else {
+        0.0
+    };
+    let orbit_r = 46.0 * (0.35 + 0.65 * d8.depth.clamp(0.0, 1.0));
+    let dot_x = phase.cos() * orbit_r;
+    let dot_y = phase.sin() * orbit_r;
+    let pan = phase.cos() * d8.depth;
+    let left_col = if d8.enabled && pan < -0.15 { acc } else { TEXT_SECONDARY };
+    let right_col = if d8.enabled && pan > 0.15 { acc } else { TEXT_SECONDARY };
+    let ring_d = orbit_r * 2.0;
+
+    let orbit_stage = row()
+        .w_full()
+        .h(148.0)
+        .center()
+        .gap(20.0)
+        .child(text("L", bold(13.0, left_col)))
+        .child(
+            div()
+                .size(116.0, 116.0)
+                .center()
+                .child(
+                    div()
+                        .size(ring_d, ring_d)
+                        .radius(ring_d * 0.5)
+                        .stroke(1.2, Color::WHITE.with_alpha(if d8.enabled { 0.22 } else { 0.10 })),
+                )
+                .child(
+                    div()
+                        .absolute(Some(58.0 - 15.0), None, None, Some(58.0 - 15.0))
+                        .size(30.0, 30.0)
+                        .radius(15.0)
+                        .center()
+                        .bg(Color::WHITE.with_alpha(0.10))
+                        .child(icon("headphones", 15.0, TEXT)),
+                )
+                .child(
+                    div()
+                        .absolute(Some(58.0 + dot_y - 7.0), None, None, Some(58.0 + dot_x - 7.0))
+                        .size(14.0, 14.0)
+                        .radius(7.0)
+                        .bg(if d8.enabled { acc } else { Color::WHITE.with_alpha(0.35) })
+                        .shadow(0.0, 10.0, if d8.enabled { acc.with_alpha(0.65) } else { Color::TRANSPARENT }),
+                ),
+        )
+        .child(text("R", bold(13.0, right_col)));
+
     col()
         .w_full()
         .child(back_button(ui, id("alab-back"), "Audio Lab"))
         .child(page_title("8D Audio"))
         .child(card_group().child(master_row))
+        .child(card_group().child(orbit_stage).margin(12.0, 0.0, 0.0, 0.0))
         .child(text("Smoothly pans stereo audio around your head. Best on headphones.", font(12.5, TEXT_SECONDARY).line_height(1.4)).margin(10.0, 4.0, 12.0, 4.0))
         .child(card_group().child(speed_row).child(row_divider()).child(depth_row))
 }
@@ -1724,10 +2222,22 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         *dirty = true;
     }
 
+    let mut pb_group = card_group().child(r_auto).child(row_divider()).child(r_norm);
+    if !shell.phone {
+        pb_group = pb_group.child(row_divider()).child(r_mute);
+    }
+    pb_group = pb_group
+        .child(row_divider())
+        .child(r_rem)
+        .child(row_divider())
+        .child(r_shuf)
+        .child(row_divider())
+        .child(r_sc);
+
     col()
         .w_full()
         .child(page_title("Playback"))
-        .child(card_group().child(r_auto).child(row_divider()).child(r_norm).child(row_divider()).child(r_mute).child(row_divider()).child(r_rem).child(row_divider()).child(r_shuf).child(row_divider()).child(r_sc))
+        .child(pb_group)
         .child(section_title("Transition"))
         .child(transition)
         .child(section_title("Skipping & Recovery"))
@@ -1745,42 +2255,82 @@ fn transition_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         ("smooth", "Smooth Fade", "8s slow blend", 0.72),
         ("vinyl", "Vinyl Cut", "0.8s crisp dip", 0.14),
     ];
-    let mut top_row = row().w_full().gap(10.0);
-    let mut bot_row = row().w_full().gap(10.0);
-    for (i, (key, label, sub, overlap)) in modes.iter().enumerate() {
-        let me = id_at("pb-transition", i);
-        if ui.clicked(me) && mode != *key {
-            set_pref(&mut shell.settings, &["playback", "transition"], json!(key));
-            *dirty = true;
+    let mut block = if shell.phone {
+        let mut r1 = row().w_full().gap(10.0);
+        let mut r2 = row().w_full().gap(10.0);
+        let mut r3 = row().w_full().gap(10.0);
+        for (i, (key, label, sub, overlap)) in modes.iter().enumerate() {
+            let me = id_at("pb-transition", i);
+            if ui.clicked(me) && mode != *key {
+                set_pref(&mut shell.settings, &["playback", "transition"], json!(key));
+                *dirty = true;
+            }
+            let picked = mode == *key;
+            let h = hover(ui, me);
+            let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.3);
+            let picture = transition_picture::picture(ui, me, *overlap, picked && *key != "gapless").w_full().h(48.0);
+            let card = col()
+                .id(me)
+                .grow(1.0)
+                .min_w(0.0)
+                .p(12.0)
+                .gap(8.0)
+                .radius(18.0)
+                .bg(CARD_BG.lerp(Color::hex(0x2a2a2a), h.max(lit * 0.6)))
+                .stroke(1.5, Color::WHITE.with_alpha(0.5 * lit))
+                .child(picture)
+                .child(
+                    row()
+                        .justify_between()
+                        .align_center()
+                        .child(col().gap(1.0).child(text(*label, bold(13.5, TEXT))).child(text(*sub, font(11.0, TEXT_SECONDARY))))
+                        .child_if(picked, || icon("check", 14.0, TEXT)),
+                );
+            match i {
+                0 | 1 => r1 = r1.child(card),
+                2 | 3 => r2 = r2.child(card),
+                _ => r3 = r3.child(card).child(div().grow(1.0).min_w(0.0)),
+            }
         }
-        let picked = mode == *key;
-        let h = hover(ui, me);
-        let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.3);
-        let picture = transition_picture::picture(ui, me, *overlap, picked && *key != "gapless").w_full().h(54.0);
-        let card = col()
-            .id(me)
-            .grow(1.0)
-            .min_w(0.0)
-            .p(12.0)
-            .gap(8.0)
-            .radius(20.0)
-            .bg(CARD_BG.lerp(Color::hex(0x2a2a2a), h.max(lit * 0.6)))
-            .stroke(1.5, Color::WHITE.with_alpha(0.5 * lit))
-            .child(picture)
-            .child(
-                row()
-                    .justify_between()
-                    .align_center()
-                    .child(col().gap(1.0).child(text(*label, bold(13.5, TEXT))).child(text(*sub, font(11.0, TEXT_SECONDARY))))
-                    .child_if(picked, || icon("check", 14.0, TEXT)),
-            );
-        if i < 2 {
-            top_row = top_row.child(card);
-        } else {
-            bot_row = bot_row.child(card);
+        col().w_full().gap(10.0).child(r1).child(r2).child(r3)
+    } else {
+        let mut top_row = row().w_full().gap(10.0);
+        let mut bot_row = row().w_full().gap(10.0);
+        for (i, (key, label, sub, overlap)) in modes.iter().enumerate() {
+            let me = id_at("pb-transition", i);
+            if ui.clicked(me) && mode != *key {
+                set_pref(&mut shell.settings, &["playback", "transition"], json!(key));
+                *dirty = true;
+            }
+            let picked = mode == *key;
+            let h = hover(ui, me);
+            let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.3);
+            let picture = transition_picture::picture(ui, me, *overlap, picked && *key != "gapless").w_full().h(54.0);
+            let card = col()
+                .id(me)
+                .grow(1.0)
+                .min_w(0.0)
+                .p(12.0)
+                .gap(8.0)
+                .radius(20.0)
+                .bg(CARD_BG.lerp(Color::hex(0x2a2a2a), h.max(lit * 0.6)))
+                .stroke(1.5, Color::WHITE.with_alpha(0.5 * lit))
+                .child(picture)
+                .child(
+                    row()
+                        .justify_between()
+                        .align_center()
+                        .child(col().gap(1.0).child(text(*label, bold(13.5, TEXT))).child(text(*sub, font(11.0, TEXT_SECONDARY))))
+                        .child_if(picked, || icon("check", 14.0, TEXT)),
+                );
+            if i < 2 {
+                top_row = top_row.child(card);
+            } else {
+                bot_row = bot_row.child(card);
+            }
         }
-    }
-    let mut block = col().w_full().gap(10.0).child(top_row).child(bot_row);
+        col().w_full().gap(10.0).child(top_row).child(bot_row)
+    };
     if mode == "crossfade" {
         let (r_len, len_changed) = slider_row(ui, id("pb-xfade"), "Length", format!("{}s", secs.round() as i32), secs, 1.0, 12.0, 1.0);
         if let Some(v) = len_changed {
@@ -1909,6 +2459,13 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         *dirty = true;
     }
 
+    let hq_song_cov = super::settings_prefs::high_quality_covers(&shell.settings);
+    let (r_hq_song_cov, f_hq_song_cov) = toggle_row(ui, id("np-hq-song-cov"), Some("album"), "High quality song cover", hq_song_cov);
+    if f_hq_song_cov {
+        set_pref(&mut shell.settings, &["nowPlaying", "highQualityCovers"], json!(!hq_song_cov));
+        *dirty = true;
+    }
+
     col()
         .w_full()
         .child(page_title("Now playing"))
@@ -1936,6 +2493,8 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         .child(section_title("Artwork & Visuals"))
         .child(
             card_group()
+                .child(r_hq_song_cov)
+                .child(row_divider())
                 .child(r_cov)
                 .child_if(anim_covers, row_divider)
                 .child_if(anim_covers, || r_cbg)
@@ -2073,7 +2632,17 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
         let picked = square == is_square;
         let h = hover(ui, me);
         let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.28);
-        let picture = paint(move |p: &mut Painter<'_>, r: Rect| style_picture(p, r, is_square, cover, acc)).w_full().h(102.0);
+        let is_phone = shell.phone;
+        let pic_h = if is_phone { 132.0 } else { 102.0 };
+        let picture = paint(move |p: &mut Painter<'_>, r: Rect| {
+            if is_phone {
+                mobile_style_picture(p, r, is_square, cover, acc);
+            } else {
+                style_picture(p, r, is_square, cover, acc);
+            }
+        })
+        .w_full()
+        .h(pic_h);
         let mut card = col()
             .id(me)
             .grow(1.0)
@@ -2108,6 +2677,60 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
         cards = cards.child(card);
     }
     cards
+}
+
+// Portrait mobile phone mockup preview for Edge to edge vs Studio Square in Mobile Settings
+fn mobile_style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<ImageId>, acc: Color) {
+    let pw = (r.h * 0.56).min(r.w * 0.72).max(58.0);
+    let phone = Rect::new(r.x + (r.w - pw) * 0.5, r.y + 2.0, pw, r.h - 4.0);
+    let bg_top = Color::hex(0x131722);
+    let bg_bot = Color::hex(0x0b0e15);
+    p.scene.fill(
+        phone,
+        12.0,
+        Fill::Linear { from: (phone.x, phone.y), to: (phone.x, phone.bottom()), start: bg_top, end: bg_bot },
+    );
+    p.scene.push_clip(phone, 12.0);
+    if square {
+        let side = (pw - 18.0).min(phone.h * 0.42);
+        let cx = phone.x + (pw - side) * 0.5;
+        let cy = phone.y + 14.0;
+        let art = Rect::new(cx, cy, side, side);
+        match cover {
+            Some(c) => p.scene.image(c, art, 6.0, 1.0),
+            None => p.scene.fill(art, 6.0, acc.lerp(Color::hex(0x23293a), 0.65)),
+        }
+        p.scene.stroke(art, 6.0, 0.75, Color::WHITE.with_alpha(0.18));
+        let ly = art.bottom() + 7.0;
+        p.scene.fill(Rect::new(phone.x + pw * 0.22, ly, pw * 0.56, 3.0), 1.5, Color::WHITE.with_alpha(0.75));
+    } else {
+        let eh = phone.h * 0.62;
+        let top_art = Rect::new(phone.x, phone.y, pw, eh);
+        let a = pw / eh.max(1.0);
+        let uv = [0.5 - 0.5 * a.clamp(0.1, 1.0), 0.0, 0.5 + 0.5 * a.clamp(0.1, 1.0), 1.0];
+        // image_uv_ramped takes scene coordinates: fade out at top_art.bottom(), full opacity from top half down to 50%
+        let ramp = [None, Some(((phone.x, top_art.bottom()), (phone.x, phone.y + eh * 0.48)))];
+        match cover {
+            Some(c) => p.scene.image_uv_ramped(c, top_art, uv, 1.0, ramp),
+            None => p.scene.fill(
+                top_art,
+                0.0,
+                Fill::Linear { from: (phone.x, phone.y), to: (phone.x, top_art.bottom()), start: acc.with_alpha(0.65), end: Color::TRANSPARENT },
+            ),
+        }
+        let ly = top_art.bottom() - 12.0;
+        p.scene.fill(Rect::new(phone.x + pw * 0.18, ly, pw * 0.64, 3.0), 1.5, Color::WHITE.with_alpha(0.85));
+    }
+    p.scene.fill(Rect::new(phone.x + pw * 0.36, phone.y + 5.0, pw * 0.28, 2.0), 1.0, Color::WHITE.with_alpha(0.45));
+    let ty = phone.bottom() - 34.0;
+    p.scene.fill(Rect::new(phone.x + 8.0, ty, pw * 0.54, 3.5), 1.75, Color::WHITE.with_alpha(0.85));
+    let sy = ty + 8.0;
+    p.scene.fill(Rect::new(phone.x + 8.0, sy, pw - 16.0, 2.2), 1.1, Color::WHITE.with_alpha(0.20));
+    p.scene.fill(Rect::new(phone.x + 8.0, sy, (pw - 16.0) * 0.58, 2.2), 1.1, acc);
+    let by = sy + 7.0;
+    p.scene.fill(Rect::new(phone.x + pw * 0.5 - 6.0, by, 12.0, 10.0), 3.0, Color::WHITE.with_alpha(0.85));
+    p.scene.pop_clip();
+    p.scene.stroke(phone, 12.0, 1.0, Color::WHITE.with_alpha(0.18));
 }
 
 // Cadenza mini full-screen player preview (Edge-to-edge bleed vs Studio Square + live visualizer + bottom dock)
@@ -2225,9 +2848,17 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         *dirty = true;
     }
 
-    let group = card_group().child(language_row(shell, ui, dirty)).child(row_divider()).child(r_bg).child(row_divider()).child(r_data).child(row_divider()).child(r_exp);
+    let mut group = card_group().child(language_row(shell, ui, dirty));
+    if !shell.phone {
+        group = group.child(row_divider()).child(r_bg);
+    }
+    let group = group.child(row_divider()).child(r_data).child(row_divider()).child(r_exp);
     #[cfg(any(target_os = "linux", windows))]
     let group = tray_rows(shell, ui, dirty, group);
+
+    if shell.phone {
+        return col().w_full().child(page_title("App behaviour")).child(group);
+    }
 
     let acc = crate::theme::accent();
     let keycap = |k: &'static str| {
@@ -2548,16 +3179,26 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
                 .child(text(lbl, bold(11.5, if active { crate::theme::BG } else { TEXT_SECONDARY }))),
         );
     }
-    let r_particles = row()
-        .w_full()
-        .min_h(52.0)
-        .px(16.0)
-        .py(10.0)
-        .gap(12.0)
-        .align_center()
-        .child(light_badge("sparkles"))
-        .child(text("Ambient particles", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
-        .child(p_btns);
+    let r_particles = if shell.phone {
+        col()
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(10.0).align_center().child(light_badge("sparkles")).child(text("Ambient particles", bold(14.0, TEXT))))
+            .child(p_btns)
+    } else {
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(16.0)
+            .py(10.0)
+            .gap(12.0)
+            .align_center()
+            .child(light_badge("sparkles"))
+            .child(text("Ambient particles", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
+            .child(p_btns)
+    };
 
     if let Some(v) = rad_changed {
         set_pref(&mut shell.settings, &["appearance", "coverRadius"], json!(v));
@@ -2635,6 +3276,27 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
             .child(r_lg_cards);
     }
 
+    let layout_group = if shell.phone {
+        card_group().child(r_rad)
+    } else {
+        card_group().child(r_pill_sz).child(row_divider()).child(r_rad)
+    };
+
+    // One-tap Low-End / Performance Mode preset for lower-spec phones & laptops
+    let low_end = !blur && !shell.settings.animated_backgrounds && p_cur == "off" && !liquid;
+    let (r_low_end, f_low_end) = toggle_row(ui, id("ap-low-end"), Some("clock"), "Low-end performance mode", low_end);
+    if f_low_end {
+        let enable_low = !low_end;
+        set_pref(&mut shell.settings, &["appearance", "blur"], json!(!enable_low));
+        set_pref(&mut shell.settings, &["appearance", "elementBlur"], json!(!enable_low));
+        set_pref(&mut shell.settings, &["appearance", "particles"], json!(if enable_low { "off" } else { "stardust" }));
+        set_pref(&mut shell.settings, &["experimental", "liquidGlass"], json!(!enable_low));
+        crate::theme::LIQUID_GLASS.store(!enable_low, std::sync::atomic::Ordering::Relaxed);
+        shell.settings.animated_backgrounds = !enable_low;
+        shell.settings.lyrics_blur = !enable_low;
+        *dirty = true;
+    }
+
     col()
         .w_full()
         .child(page_title("Customisation"))
@@ -2644,10 +3306,12 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         .child(section_title("Liquid Glass"))
         .child(lg_group)
         .child(section_title("Layout & Surfaces"))
-        .child(card_group().child(r_pill_sz).child(row_divider()).child(r_rad))
+        .child(layout_group)
         .child(section_title("Motion & Effects"))
         .child(
             card_group()
+                .child(r_low_end)
+                .child(row_divider())
                 .child(r_particles)
                 .child(row_divider())
                 .child(r_cov)
@@ -2684,7 +3348,17 @@ fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
         pills = pills.child(action_pill(ui, me, label, false, value == current));
     }
     let copy = col().grow(1.0).min_w(0.0).child(text("Language", bold(14.0, TEXT)));
-    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).child(light_badge("info")).child(copy).child(pills)
+    if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(12.0).align_center().child(light_badge("info")).child(copy))
+            .child(pills.wrap())
+    } else {
+        row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).child(light_badge("info")).child(copy).child(pills)
+    }
 }
 
 // three pills for how sharp blurs are, with a line under saying what the picked one costs
@@ -2701,7 +3375,17 @@ fn blur_quality_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
         pills = pills.child(action_pill(ui, me, label, false, quality == current));
     }
     let copy = col().grow(1.0).min_w(0.0).child(text("Blur quality", bold(14.0, TEXT)));
-    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).align_center().child(light_badge("sparkles")).child(copy).child(pills)
+    if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(12.0).align_center().child(light_badge("sparkles")).child(copy))
+            .child(pills.wrap())
+    } else {
+        row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).align_center().child(light_badge("sparkles")).child(copy).child(pills)
+    }
 }
 
 // storage
@@ -2953,16 +3637,26 @@ fn render_advanced<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_d
         }
         decay_pills = decay_pills.child(action_pill(ui, me, label, false, active));
     }
-    let decay_row = row()
-        .w_full()
-        .min_h(52.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(12.0)
-        .align_center()
-        .child(light_badge("sparkles"))
-        .child(text("Recency decay window", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
-        .child(decay_pills);
+    let decay_row = if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(12.0).align_center().child(light_badge("sparkles")).child(text("Recency decay window", bold(14.0, TEXT))))
+            .child(decay_pills.wrap())
+    } else {
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(12.0)
+            .align_center()
+            .child(light_badge("sparkles"))
+            .child(text("Recency decay window", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
+            .child(decay_pills)
+    };
 
     let (r_like_boost, like_boost_ch) = slider_row(
         ui,
@@ -2997,16 +3691,26 @@ fn render_advanced<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_d
         };
         skip_pills = skip_pills.child(action_pill(ui, me, lbl, false, active));
     }
-    let skip_row = row()
-        .w_full()
-        .min_h(52.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(12.0)
-        .align_center()
-        .child(light_badge("close"))
-        .child(text("Artist skip suppression", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
-        .child(skip_pills);
+    let skip_row = if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(12.0).align_center().child(light_badge("close")).child(text("Artist skip suppression", bold(14.0, TEXT))))
+            .child(skip_pills.wrap())
+    } else {
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(12.0)
+            .align_center()
+            .child(light_badge("close"))
+            .child(text("Artist skip suppression", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
+            .child(skip_pills)
+    };
 
     let mut cap_pills = row().gap(6.0);
     for (idx, cap) in [1usize, 2, 3, 4].into_iter().enumerate() {
@@ -3025,16 +3729,26 @@ fn render_advanced<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_d
         };
         cap_pills = cap_pills.child(action_pill(ui, me, lbl, false, active));
     }
-    let cap_row = row()
-        .w_full()
-        .min_h(52.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(12.0)
-        .align_center()
-        .child(light_badge("artist"))
-        .child(text("Max songs per artist", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
-        .child(cap_pills);
+    let cap_row = if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(row().gap(12.0).align_center().child(light_badge("artist")).child(text("Max songs per artist", bold(14.0, TEXT))))
+            .child(cap_pills.wrap())
+    } else {
+        row()
+            .w_full()
+            .min_h(52.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(12.0)
+            .align_center()
+            .child(light_badge("artist"))
+            .child(text("Max songs per artist", bold(14.0, TEXT)).grow(1.0).min_w(0.0))
+            .child(cap_pills)
+    };
 
     if ui.clicked(id("td-refresh")) {
         shell.backend.local_recommend();
@@ -3048,14 +3762,24 @@ fn render_advanced<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_d
     } else {
         "Local recommendation engine ready".to_string()
     };
-    let latency_row = row()
-        .w_full()
-        .px(14.0)
-        .py(10.0)
-        .justify_between()
-        .align_center()
-        .child(text(latency_label, font(12.0, TEXT_SECONDARY)))
-        .child(action_pill(ui, id("td-refresh"), "Refresh now", false, false));
+    let latency_row = if shell.phone {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .child(text(latency_label, font(12.0, TEXT_SECONDARY)))
+            .child(action_pill(ui, id("td-refresh"), "Refresh now", false, false))
+    } else {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .justify_between()
+            .align_center()
+            .child(text(latency_label, font(12.0, TEXT_SECONDARY)))
+            .child(action_pill(ui, id("td-refresh"), "Refresh now", false, false))
+    };
 
     let updates = super::update::section(shell, ui, dirty);
     col()

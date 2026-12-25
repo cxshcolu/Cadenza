@@ -3,7 +3,7 @@
 use super::artwork::{self, CoverChoice, CoverStyle, Shape};
 use super::shelves::Frame;
 use super::{Covers, Opened};
-use crate::backend::{Backend, CollectionId, PlaylistEdit, LOCAL_LIKED_ID};
+use crate::backend::{Backend, CollectionId, PlaylistEdit, LOCAL_DOWNLOADS_ID, LOCAL_LIKED_ID};
 use crate::gfx::Color;
 use crate::theme::{bold, font, ACCENT, HOVER, SURFACE, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
 use crate::ui::{col, div, icon, id, id_at, row, sub, text, text_raw, Curve, El, Ui};
@@ -173,7 +173,7 @@ impl LibraryPage {
         }
     }
 
-    pub fn view<'a>(&'a mut self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame) -> (El<'a>, LibraryAction) {
+    pub fn view<'a>(&'a mut self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, downloads_count: usize) -> (El<'a>, LibraryAction) {
         let mut action = LibraryAction::None;
         for i in 0..FILTERS.len() {
             if ui.clicked(id_at("lib-chip", i)) {
@@ -185,13 +185,16 @@ impl LibraryPage {
             action = LibraryAction::NewPlaylist;
         }
         let this: &'a Self = self;
-        let mut page = col().scroll_y(id("library")).w_full().h_full().pad(96.0, frame.gutter, 120.0, frame.content_x);
+        let mobile = crate::system::MOBILE || frame.width < 520.0;
+        let top_pad = if mobile { 54.0 } else { 96.0 };
+        let bottom_pad = if mobile { 32.0 } else { 120.0 };
+        let mut page = col().scroll_y(id("library")).w_full().h_full().pad(top_pad, frame.gutter, bottom_pad, frame.content_x);
         let subtitle = match &this.snapshot {
             None => "Loading your library…".to_string(),
             Some(snap) => library_summary(snap),
         };
         page = page
-            .child(text("Library", bold(44.0, TEXT).tracking(-0.05)))
+            .child(text("Library", bold(if mobile { 34.0 } else { 44.0 }, TEXT).tracking(-0.05)))
             .child(text(subtitle, font(14.0, TEXT_SECONDARY)).margin(4.0, 0.0, 0.0, 0.0))
             .child(chips(ui, this.filter).margin(20.0, 0.0, 0.0, 0.0));
         let Some(snap) = &this.snapshot else {
@@ -202,6 +205,7 @@ impl LibraryPage {
                 let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
                 tiles = tiles
                     .child(liked_tile(ui, covers, snap, &mut action))
+                    .child(downloads_tile(ui, downloads_count, &mut action))
                     .child(local_tile(ui, &mut action));
                 // Sort user playlists so the most recently played playlist sits right after Local files
                 let mut order: Vec<usize> = (0..snap.playlists.len()).collect();
@@ -334,6 +338,56 @@ fn chips<'a>(ui: &mut Ui, on: usize) -> El<'a> {
     strip
 }
 
+// Dedicated offline Downloaded Music playlist card inside Library
+fn downloads_tile<'a>(ui: &mut Ui, count: usize, action: &mut LibraryAction) -> El<'a> {
+    let me = id("lib-downloads-tile");
+    if ui.clicked(me) {
+        *action = LibraryAction::Open(Opened {
+            id: CollectionId::Playlist(LOCAL_DOWNLOADS_ID.to_string()),
+            title: "Downloaded music".into(),
+            cover: None,
+        });
+    }
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.02, 0.96);
+    let emerald = Color::hex(0x34d399);
+    let art = row()
+        .size(ART_SIZE, ART_SIZE)
+        .radius(ART_RADIUS)
+        .center()
+        .bg_vertical(emerald.lerp(Color::hex(0x132422), 0.60), Color::hex(0x0f1517))
+        .stroke(1.0, Color::WHITE.with_alpha(0.08 + 0.08 * lit))
+        .child(
+            row()
+                .size(56.0, 56.0)
+                .radius(16.0)
+                .center()
+                .bg(emerald.with_alpha(0.18))
+                .child(icon("download", 26.0, emerald)),
+        );
+    let sub = if count == 0 {
+        "Available offline".to_string()
+    } else {
+        song_count(count)
+    };
+    col()
+        .id(me)
+        .w(TILE_W)
+        .no_shrink()
+        .p(TILE_PAD)
+        .radius(16.0)
+        .bg(Color::WHITE.with_alpha(0.05 * lit))
+        .scale(press)
+        .child(art)
+        .child(
+            col()
+                .margin(10.0, 0.0, 0.0, 0.0)
+                .min_w(0.0)
+                .child(text("Downloaded music", bold(13.5, TEXT).lines(1)))
+                .child(text(sub, font(12.0, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
+        )
+}
+
 // Dedicated Local Files playlist card inside Library (not shown in the sidebar)
 fn local_tile<'a>(ui: &mut Ui, action: &mut LibraryAction) -> El<'a> {
     let me = id("lib-local-tile");
@@ -360,14 +414,19 @@ fn local_tile<'a>(ui: &mut Ui, action: &mut LibraryAction) -> El<'a> {
     col()
         .id(me)
         .w(TILE_W)
+        .no_shrink()
         .p(TILE_PAD)
-        .gap(8.0)
         .radius(16.0)
         .bg(Color::WHITE.with_alpha(0.05 * lit))
         .scale(press)
         .child(art)
-        .child(text("Local files", bold(14.0, TEXT).lines(1)))
-        .child(text("On this computer", font(12.0, TEXT_SECONDARY).lines(1)))
+        .child(
+            col()
+                .margin(10.0, 0.0, 0.0, 0.0)
+                .min_w(0.0)
+                .child(text("Local files", bold(13.5, TEXT).lines(1)))
+                .child(text("On this device", font(12.0, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
+        )
 }
 
 #[allow(dead_code)]

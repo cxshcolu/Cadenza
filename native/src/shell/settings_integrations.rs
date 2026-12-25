@@ -99,10 +99,8 @@ fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let s = &shell.settings;
     let discord_on = pref_bool(s, &["integrations", "discord", "enabled"], true);
     let (discord_line, discord_live) = match (discord_on, shell.backend.discord_status()) {
-        (false, _) => ("Off".to_string(), false),
-        (true, DiscordStatus::Connected) => ("Showing on your profile".to_string(), true),
-        (true, _) if discord_client_missing(shell) => ("Needs an application ID".to_string(), false),
-        (true, _) => ("Waiting for the Discord app".to_string(), false),
+        (true, DiscordStatus::Connected) => ("Discord RPC Connected".to_string(), true),
+        _ => ("Not Connected".to_string(), false),
     };
     let lfm_user = pref_str(s, &["integrations", "lastfm", "user"], "").to_string();
     let lb_user = pref_str(s, &["integrations", "listenbrainz", "user"], "").to_string();
@@ -213,7 +211,7 @@ pub(crate) fn start_discord_auth(shell: &mut Shell) {
     let cid = discord_client_id(shell);
     shell.settings_ui.integrations.discord_waiting = true;
     shell.backend.discord_authorize(cid);
-    shell.toast("Approve Cadenza in your browser to connect Discord.".into());
+    shell.toast("Approve Cadenza in Discord to connect your account.".into());
 }
 
 pub(crate) fn cancel_discord_auth(shell: &mut Shell) {
@@ -313,13 +311,6 @@ fn discord_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
         .w_full()
         .child(back_button(ui, id("int-back"), "Integrations"))
         .child(page_title("Discord Rich Presence"))
-        .child(
-            text(
-                "Shows what you're listening to on Discord automatically whenever Discord Desktop is running — no sign-in required.",
-                font(12.5, TEXT_SECONDARY),
-            )
-            .margin(0.0, 0.0, 12.0, 2.0),
-        )
         .child(preview)
         .child(card_group().margin(14.0, 0.0, 0.0, 0.0).child(r_on).child(row_divider()).child(r_hide).child(row_divider()).child(r_btn))
         .child(section_title("Activity"))

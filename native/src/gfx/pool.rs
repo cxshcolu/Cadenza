@@ -10,6 +10,9 @@ const SIZE_STEP: u32 = 64;
 const IDLE_AGE: Duration = Duration::from_secs(3);
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 // past this the pool lets go of textures the last frame didn't draw into, so retina spikes shrink right back down
+#[cfg(target_os = "android")]
+const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
 const MAX_POOL_BYTES: usize = 36 * 1024 * 1024;
 
 pub(crate) struct PoolTex {

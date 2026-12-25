@@ -1,4 +1,4 @@
-// things outside mochy that follow what's playing, discord's status and the scrobble sites
+// things outside Cadenza that follow what's playing, discord's status and the scrobble sites
 
 pub mod discord;
 pub mod scrobble;
@@ -64,6 +64,114 @@ fn open_windows(url: &str) -> bool {
     result > 32
 }
 
+#[cfg(target_os = "android")]
+fn open_android(url: &str) -> bool {
+    use jni::objects::{JObject, JValue};
+    let ctx = ndk_context::android_context();
+    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
+        Ok(vm) => vm,
+        Err(_) => return false,
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    // Wrap the global NativeActivity pointer in ManuallyDrop so Drop never deletes Android's global ref
+    let activity = std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+    let Ok(action_view) = env.new_string("android.intent.action.VIEW") else {
+        return false;
+    };
+    let Ok(url_jstr) = env.new_string(url) else {
+        return false;
+    };
+    let Ok(uri_val) = env.call_static_method(
+        "android/net/Uri",
+        "parse",
+        "(Ljava/lang/String;)Landroid/net/Uri;",
+        &[JValue::Object(&url_jstr)],
+    ) else {
+        let _ = env.exception_clear();
+        return false;
+    };
+    let Ok(uri_obj) = uri_val.l() else {
+        return false;
+    };
+    let Ok(intent) = env.new_object(
+        "android/content/Intent",
+        "(Ljava/lang/String;Landroid/net/Uri;)V",
+        &[JValue::Object(&action_view), JValue::Object(&uri_obj)],
+    ) else {
+        let _ = env.exception_clear();
+        return false;
+    };
+    // FLAG_ACTIVITY_NEW_TASK (0x10000000) so startActivity works reliably from background tokio threads
+    let _ = env.call_method(
+        &intent,
+        "addFlags",
+        "(I)Landroid/content/Intent;",
+        &[JValue::Int(0x1000_0000)],
+    );
+    let res = env.call_method(
+        &*activity,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&intent)],
+    );
+    if res.is_err() {
+        let _ = env.exception_clear();
+        return false;
+    }
+    true
+}
+
+// Brings Cadenza back to the foreground on Android right after an OAuth browser callback completes
+pub fn bring_to_front() {
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::{JObject, JValue};
+        let ctx = ndk_context::android_context();
+        let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let activity = std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+        let Ok(pm_val) = env.call_method(&*activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[]) else {
+            let _ = env.exception_clear();
+            return;
+        };
+        let Ok(pm) = pm_val.l() else { return };
+        let Ok(pkg_val) = env.call_method(&*activity, "getPackageName", "()Ljava/lang/String;", &[]) else {
+            let _ = env.exception_clear();
+            return;
+        };
+        let Ok(pkg) = pkg_val.l() else { return };
+        let Ok(intent_val) = env.call_method(
+            &pm,
+            "getLaunchIntentForPackage",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&pkg)],
+        ) else {
+            let _ = env.exception_clear();
+            return;
+        };
+        let Ok(intent) = intent_val.l() else { return };
+        if intent.is_null() {
+            return;
+        }
+        // FLAG_ACTIVITY_NEW_TASK (0x10000000) | FLAG_ACTIVITY_SINGLE_TOP (0x20000000) | FLAG_ACTIVITY_REORDER_TO_FRONT (0x00020000)
+        let _ = env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x3002_0000)],
+        );
+        let _ = env.call_method(
+            &*activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        );
+        let _ = env.exception_clear();
+    }
+}
+
 // opens a link in the person's own browser
 pub fn open_in_browser(url: &str) -> bool {
     if !is_web_url(url) {
@@ -77,7 +185,11 @@ pub fn open_in_browser(url: &str) -> bool {
     {
         open_windows(url)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        open_android(url)
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     {
         std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
     }

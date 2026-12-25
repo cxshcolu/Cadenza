@@ -59,6 +59,7 @@ enum Act {
     ToggleYtVideo,
     ToggleHqCovers,
     SleepTimer,
+    AudioLab,
     Output,
     InMyPlaylists,
 }
@@ -237,13 +238,17 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                 vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue")],
             ];
             if from_player {
-                groups.push(vec![
+                let mut player_group = vec![
                     Item(Act::SongDetails, "info", "Song details"),
                     Item(Act::ToggleYtVideo, "play", "Music video"),
-                    Item(Act::ToggleHqCovers, "sparkles", "High quality covers"),
+                    Item(Act::AudioLab, "sparkles", "Sound Lab settings"),
+                    Item(Act::ToggleHqCovers, "album", "High quality covers"),
                     Item(Act::SleepTimer, "clock", "Sleep timer"),
-                    Item(Act::Output, "volume", "Device output"),
-                ]);
+                ];
+                if !shell.phone {
+                    player_group.push(Item(Act::Output, "volume", "Device output"));
+                }
+                groups.push(player_group);
             }
             let mut take_out = Vec::new();
             if playlist.is_some() {
@@ -257,7 +262,9 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                 groups.push(take_out);
             }
             let download = match song.source.as_deref() {
-                Some(s) if s.starts_with("link:") => "Copy to this computer",
+                Some(s) if s.starts_with("link:") => "Copy to this device",
+                Some("local") => "Local file",
+                _ if crate::audio::disk_cache::is_downloaded(&song.id) => "Downloaded",
                 _ => "Download",
             };
             ([Item(Act::Download, "download", download), Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
@@ -394,8 +401,11 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 shell.backend.save_from_device(song.clone());
                 shell.toast("Copying from the phone...".into());
             }
-            Some("local") => shell.toast("This song is already on this computer.".into()),
-            _ => shell.toast("Downloads aren't available on desktop yet.".into()),
+            Some("local") => shell.toast("This song is already stored on this device.".into()),
+            _ => {
+                let hq = super::settings_prefs::high_quality_stream(&shell.settings);
+                shell.backend.download_song(song.clone(), hq);
+            }
         },
         (Act::PlayNext, Target::Song { song, .. }) => {
             let again = shell.current.as_ref().is_some_and(|c| c.id == song.id);
@@ -414,6 +424,13 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 shell.pick(song.clone());
             }
             shell.toast("Starting a radio from this song.".into());
+        }
+        (Act::AudioLab, _) => {
+            shell.full_open = false;
+            shell.settings_ui.open = true;
+            shell.settings_ui.category = super::settings_prefs::Category::AudioLab;
+            shell.settings_ui.phone_page = true;
+            shell.settings_ui.audio_lab_sub = None;
         }
         (Act::Share, _) => share(shell, &target),
         (Act::ViewAlbum, Target::Song { song, .. }) => match song.album.clone() {
@@ -666,14 +683,88 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         Page::SleepTimer => super::sleep_timer::build(shell, ui, show_back),
         Page::Output => super::play_on::build(shell, ui, show_back),
     };
-    let clamped = ph.min((h - 96.0).max(240.0));
-    let (rect, rise) = place(ui, anchor, at, w, h, width, clamped);
+    let clamped = ph.min((h - if shell.phone { 120.0 } else { 96.0 }).max(240.0));
     let scrollable = ph > clamped || matches!(page, Page::AboutSong | Page::StreamInfo | Page::SongDetails | Page::SleepTimer | Page::Output);
     let inner = if scrollable {
         col().scroll_y(id("sheet-scroll")).w_full().grow(1.0).min_h(0.0).gap(GAP).children(body)
     } else {
         col().w_full().gap(GAP).children(body)
     };
+    if shell.phone {
+        // Native mobile Vitro Liquid Glass bottom sheet: smooth slide-up from off-screen + interactive pull-down handle to dismiss
+        let sheet_w = (w - 20.0).max(260.0);
+        let sheet_h = (clamped + 24.0).min(h - shell.insets.top - 48.0);
+        let bottom_gap = (shell.insets.bottom - 2.0).max(12.0);
+        let rect = Rect::new(10.0, h - bottom_gap - sheet_h, sheet_w, sheet_h);
+
+        let at_top = ui.scroll_offset(id("sheet-scroll")) <= 1.5;
+        let dy = ui.input.raw_scroll_y();
+        let touching = ui.input.touching;
+        let dt = ui.dt();
+        let (sheet_pull, ate_scroll) = {
+            let p: &mut f32 = ui.memory(id("sheet-pull-down"));
+            let mut eat = false;
+            if !showing {
+                *p = 0.0;
+            } else if touching {
+                if *p > 0.0 {
+                    *p = (*p - dy).max(0.0);
+                    eat = true;
+                } else if at_top && dy < 0.0 {
+                    *p = (-dy).max(0.0);
+                    eat = true;
+                }
+            } else if *p > 0.0 {
+                if *p > 86.0 {
+                    shell.sheet.open = false;
+                    *p = 0.0;
+                } else {
+                    *p *= (-dt * 16.0).exp();
+                    if *p < 0.5 {
+                        *p = 0.0;
+                    }
+                }
+            }
+            (*p, eat)
+        };
+        if ate_scroll {
+            ui.input.scroll_direct = 0.0;
+        }
+        if sheet_pull > 0.0 {
+            ui.keep_moving();
+        }
+
+        let liquid = crate::theme::is_liquid_glass();
+        let handle = row().w_full().h(20.0).center().margin(0.0, 0.0, 2.0, 0.0).child(
+            div().size(40.0, 4.5).radius(2.25).bg(Color::WHITE.with_alpha(0.36)),
+        );
+        let mut sheet = col()
+            .id(id("sheet-panel"))
+            .w_full()
+            .h_full()
+            .p(14.0)
+            .gap(GAP)
+            .radius(22.0);
+        if liquid {
+            sheet = sheet
+                .glass(crate::theme::liquid_blur().min(18.0), crate::theme::liquid_sat())
+                .bg(Color::hex(0x101420).with_alpha(0.78))
+                .stroke(1.15, crate::theme::liquid_rim());
+        } else {
+            sheet = sheet.bg(PANEL).stroke(1.0, Color::WHITE.with_alpha(0.10));
+        }
+        let slide_y = (sheet_h + bottom_gap + 20.0) * (1.0 - open) + sheet_pull;
+        let moved_rect = Rect::new(rect.x, rect.y + slide_y, rect.w, rect.h);
+        let sheet = sheet
+            .shadow(16.0, 44.0, Color::BLACK.with_alpha(0.55))
+            .clip()
+            .opacity(open)
+            .child(handle)
+            .child(inner);
+        ui.render(scene, text_system, sheet, moved_rect);
+        return;
+    }
+    let (rect, rise) = place(ui, anchor, at, w, h, width, clamped);
     let sheet = panel(id("sheet-panel"), open, rise, width, clamped, PAD).child(inner);
     ui.render(scene, text_system, sheet, rect);
 }

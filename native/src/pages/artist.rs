@@ -6,12 +6,11 @@ use super::Covers;
 use crate::backend::ArtistData;
 use crate::canvas::{apple_art, apple_art_format, ArtistEditorial};
 use crate::gfx::{Color, Fill, ImageId, Rect};
-use crate::theme::{bold, font, SURFACE, TEXT, TEXT_SECONDARY};
+use crate::theme::{bold, font, BG, SURFACE, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, icon, id, image, paint, row, sub, text, text_raw, El, Painter, Ui};
 use crate::widgets::{bounce, hover};
 use cadenza_core::youtube::models::{ArtistPage, SongItem, YTItem};
 
-const CARD: Color = Color::hex(0x2e2e2e);
 // artist shelves keep their scroll ids apart from home's
 const SHELF_BASE: usize = 700;
 
@@ -127,8 +126,8 @@ impl ArtistView {
                 (None, Some(v)) => draw_cover(p, v, pic, 16.0 / 9.0, live_fade),
                 (None, None) => p.scene.fill(pic, 0.0, SURFACE),
             }
-            p.scene.fill(r, 0.0, Color::BLACK.with_alpha(0.22));
-            p.scene.fill(r, 0.0, Fill::Linear { from: (0.0, r.y + r.h * 0.38), to: (0.0, r.bottom()), start: Color::TRANSPARENT, end: Color::BLACK });
+            p.scene.fill(r, 0.0, Color::BLACK.with_alpha(0.18));
+            p.scene.fill(r, 0.0, Fill::Linear { from: (0.0, r.y + r.h * 0.36), to: (0.0, r.bottom()), start: Color::TRANSPARENT, end: BG });
             p.scene.pop_clip();
         })
         .absolute(Some(0.0), Some(0.0), None, Some(0.0))
@@ -186,39 +185,57 @@ impl ArtistView {
                 page = page.child(div().h(140.0));
             }
         }
+        // Back pill tracks the sidebar rail edge cleanly with Liquid Glass styling
         let back_me = id("artist-back");
         let lit = hover(ui, back_me);
-        let back = row()
+        let press = bounce(ui, back_me, 1.03, 0.95);
+        let liquid = crate::theme::is_liquid_glass();
+        let mut back = row()
             .id(back_me)
+            .h(36.0)
             .gap(6.0)
             .px(14.0)
-            .py(8.0)
-            .radius(999.0)
-            .bg(Color::BLACK.with_alpha(0.3 + 0.15 * lit))
+            .radius(18.0)
+            .align_center()
+            .scale(press)
+            .bg(if liquid {
+                Color::WHITE.with_alpha(0.12 + 0.08 * lit)
+            } else {
+                SURFACE.with_alpha(0.84 + 0.12 * lit)
+            })
+            .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.12) })
             .child(icon("arrowLeft", 14.0, TEXT))
-            .child(text("Back", bold(13.0, TEXT)))
-            .absolute(Some(top), None, None, Some((frame.content_x + 20.0).max(72.0)));
+            .child(text("Back", bold(13.0, TEXT)));
+        if liquid {
+            back = back.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat()).clip();
+        }
+        let back = back.absolute(Some(top), None, None, Some(frame.content_x + 12.0));
         (div().w_full().h_full().child(page).child(back), action)
     }
 
-    // about and the latest release, side by side as in the mockup
+    // about and the latest release, side by side in Cadenza Liquid Glass
     fn cards<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, data: &'a ArtistData, frame: &Frame, action: &mut ArtistAction) -> El<'a> {
+        let liquid = crate::theme::is_liquid_glass();
         let apple = self.editorial();
         let bio = apple.and_then(|a| a.bio.clone()).or_else(|| data.page.description.clone()).unwrap_or_else(|| format!("{} on YouTube Music.", self.name));
         // the card shows the first paragraph, since the clamp counts lines per paragraph and the rest would spill past it
         let bio = bio.split('\n').map(str::trim).find(|p| !p.is_empty()).unwrap_or_default().to_string();
-        let about = col()
+        let mut about = col()
             .w(0.0)
             .grow(1.0)
             .min_w(0.0)
             .h(168.0)
             .p(24.0)
             .gap(10.0)
-            .radius(30.0)
-            .bg(CARD)
+            .radius(if liquid { 24.0 } else { 20.0 })
+            .bg(if liquid { Color::WHITE.with_alpha(0.075) } else { SURFACE })
+            .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.07) })
             .clip()
             .child(text("About", bold(19.0, TEXT).tracking(-0.03)))
             .child(text(bio, font(14.0, TEXT_SECONDARY).line_height(1.42).lines(4)));
+        if liquid {
+            about = about.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
+        }
 
         // youtube's newest album or single when it has one since that's what can open, and apple's details fill in the rest
         let latest_item = data.page.sections.iter().filter(|s| s.items.iter().any(|i| matches!(i, YTItem::Album(_)))).flat_map(|s| s.items.iter()).find(|i| matches!(i, YTItem::Album(_)));
@@ -244,7 +261,7 @@ impl ArtistView {
             Some(img) => image(img).size(104.0, 104.0).radius(16.0).shadow(8.0, 22.0, Color::BLACK.with_alpha(0.4)),
             None => div().size(104.0, 104.0).radius(16.0).bg(SURFACE).no_shrink(),
         };
-        let latest = col()
+        let mut latest = col()
             .id(me)
             .w(0.0)
             .grow(1.0)
@@ -252,11 +269,20 @@ impl ArtistView {
             .h(168.0)
             .p(24.0)
             .gap(12.0)
-            .radius(30.0)
-            .bg(CARD.lerp(Color::hex(0x383838), lit))
+            .radius(if liquid { 24.0 } else { 20.0 })
+            .bg(if liquid {
+                Color::WHITE.with_alpha(0.075 + 0.055 * lit)
+            } else {
+                SURFACE.lerp(Color::hex(0x262c3a), lit)
+            })
+            .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.07 + 0.06 * lit) })
+            .clip()
             .scale(press)
             .child(text("Latest Release", bold(19.0, TEXT).tracking(-0.03)))
             .child(row().gap(16.0).align_center().child(art.size(84.0, 84.0)).child(col().grow(1.0).min_w(0.0).gap(4.0).child(text(name, bold(15.5, TEXT).lines(2))).child(text(detail, font(13.0, TEXT_SECONDARY).lines(1)))));
+        if liquid {
+            latest = latest.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
+        }
         row().w_full().no_shrink().gap(24.0).pad(10.0, frame.gutter + 8.0, 18.0, frame.content_x + 32.0).child(about).child(latest)
     }
 }
@@ -289,6 +315,7 @@ fn pill<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str, label: &'static 
     let me = id(me);
     let lit = hover(ui, me);
     let press = bounce(ui, me, 1.04, 0.95);
+    let acc = crate::theme::accent();
     row()
         .id(me)
         .h(46.0)
@@ -296,15 +323,32 @@ fn pill<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str, label: &'static 
         .gap(8.0)
         .radius(23.0)
         .center()
-        .bg(Color::WHITE.with_alpha(0.92 + 0.08 * lit))
+        .bg(acc.lerp(Color::WHITE, 0.10 * lit))
         .scale(press)
-        .child(icon(glyph, 15.0, Color::BLACK))
-        .child(text(label, bold(15.0, Color::BLACK)))
+        .child(icon(glyph, 15.0, BG))
+        .child(text(label, bold(15.0, BG)))
 }
 
 fn round<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str) -> El<'a> {
     let me = id(me);
     let lit = hover(ui, me);
     let press = bounce(ui, me, 1.06, 0.92);
-    row().id(me).size(46.0, 46.0).radius(23.0).center().bg(Color::WHITE.with_alpha(0.86 + 0.14 * lit)).scale(press).child(icon(glyph, 17.0, Color::BLACK))
+    let liquid = crate::theme::is_liquid_glass();
+    let mut btn = row()
+        .id(me)
+        .size(46.0, 46.0)
+        .radius(23.0)
+        .center()
+        .bg(if liquid {
+            Color::WHITE.with_alpha(0.14 + 0.10 * lit)
+        } else {
+            SURFACE.lerp(Color::WHITE, 0.08 + 0.08 * lit)
+        })
+        .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.14) })
+        .scale(press)
+        .child(icon(glyph, 17.0, TEXT));
+    if liquid {
+        btn = btn.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat()).clip();
+    }
+    btn
 }

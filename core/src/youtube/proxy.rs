@@ -241,6 +241,17 @@ fn response_start_offset(status: u16, content_range: Option<&str>) -> Option<u64
     }
 }
 
+fn cap_googlevideo_range(url: &str, range: &str) -> Option<String> {
+    if !url.contains("googlevideo.com") {
+        return None;
+    }
+    let spec = range.trim().strip_prefix("bytes=")?;
+    let start_str = spec.strip_suffix('-')?;
+    let start = start_str.parse::<u64>().ok()?;
+    let end = start.saturating_add(1_048_575);
+    Some(format!("bytes={}-{}", start, end))
+}
+
 fn apply_prefix_patch(buf: &mut [u8], offset: u64, patch: &[u8]) {
     let Ok(start) = usize::try_from(offset) else {
         return;

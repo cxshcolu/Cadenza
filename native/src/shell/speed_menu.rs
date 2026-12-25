@@ -45,24 +45,24 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     for (i, (_title, target_rate, want_rev, rev_preset, rev_mix)) in PRESETS.iter().enumerate() {
         if ui.clicked(id_at("sm-preset", i)) {
             set_pref(&mut shell.settings, &["audioLab", "speed", "rate"], json!(*target_rate));
-            set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(*want_rev));
+            set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(*want_rev));
             if *want_rev {
                 if let Some(preset) = REVERB_PRESETS.iter().find(|p| p.id == *rev_preset) {
                     apply_reverb_preset(&mut shell.settings, preset);
                 }
-                set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "mix"], json!(*rev_mix));
+                set_pref(&mut shell.settings, &["audioLab", "reverb", "mix"], json!(*rev_mix));
             }
             dirty = true;
         }
     }
     if ui.clicked(id("sm-rev-toggle")) {
-        let rev_on = pref_bool(&shell.settings, &["audioLab", "fx", "reverb", "enabled"], false);
-        set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(!rev_on));
+        let rev_on = pref_bool(&shell.settings, &["audioLab", "reverb", "enabled"], false);
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(!rev_on));
         dirty = true;
     }
     if ui.clicked(id("sm-reset")) {
         set_pref(&mut shell.settings, &["audioLab", "speed", "rate"], json!(1.0));
-        set_pref(&mut shell.settings, &["audioLab", "fx", "reverb", "enabled"], json!(false));
+        set_pref(&mut shell.settings, &["audioLab", "reverb", "enabled"], json!(false));
         dirty = true;
     }
     if dirty {
@@ -87,7 +87,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let acc = crate::theme::accent();
     let rate = playback_speed(&shell.settings);
-    let rev_on = pref_bool(&shell.settings, &["audioLab", "fx", "reverb", "enabled"], false);
+    let rev_on = pref_bool(&shell.settings, &["audioLab", "reverb", "enabled"], false);
 
     let ph = 342.0_f32;
     let (rect, rise) = place(ui, shell.speed_menu_shown, None, w, h, WIDTH, ph);

@@ -578,8 +578,8 @@ impl Engine {
                 p.scene.pop_clip();
             }
         }
-        // a vertical scroll view that has somewhere to go shows a scrollbar along its right edge, on top of its content
-        if let (true, Some((id, Axis::Y))) = (draw_self && el.scrollbar && !visible.is_empty(), el.scroll) {
+        // a vertical scroll view that has somewhere to go shows a scrollbar along its right edge on desktop (hidden on touch/mobile)
+        if let (true, Some((id, Axis::Y))) = (draw_self && el.scrollbar && !crate::system::MOBILE && !visible.is_empty(), el.scroll) {
             if let Some(state) = scrolls.get_mut(&id) {
                 paint_scrollbar(p, hits, id, state, rect, visible, el.bar_clear);
             }

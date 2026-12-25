@@ -915,10 +915,13 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         .and_then(|url| shell.images.get(&shell.backend, url, 96.0, 96.0, 2.0));
     let shown_avatar = dc_avatar_tex.or(shell.profiles.avatar_tex);
 
+    let is_phone = shell.phone;
     let liquid = crate::theme::is_liquid_glass();
     let card_bg = if liquid { Color::rgba(0.09, 0.11, 0.16, 0.58) } else { Color::hex(0x181c26) };
     let banner_color = dc_user.as_ref().and_then(|u| u.banner_color).map(Color::hex).unwrap_or(acc);
-    let banner_h = 138.0_f32;
+    let banner_h = if is_phone { 108.0_f32 } else { 138.0_f32 };
+    let av_outer = if is_phone { 76.0_f32 } else { 88.0_f32 };
+    let av_inner_sz = av_outer - 8.0;
     let banner_base = match dc_banner_tex {
         Some(tex) => div().w_full().h(banner_h).clip().child(image(tex).w_full().h_full()),
         None => div()
@@ -934,7 +937,7 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         .child(
             div()
                 .absolute(None, Some(0.0), Some(0.0), Some(0.0))
-                .h(56.0)
+                .h(48.0)
                 .bg_vertical(Color::TRANSPARENT, card_bg),
         );
 
@@ -944,19 +947,19 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let av_press = bounce(ui, avatar_id, 1.02, 0.96);
     let initial = card_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "C".into());
     let av_inner = if let Some(tex) = shown_avatar {
-        image(tex).w(80.0).h(80.0).radius(18.0)
+        image(tex).w(av_inner_sz).h(av_inner_sz).radius(16.0)
     } else {
         row()
-            .size(80.0, 80.0)
-            .radius(18.0)
+            .size(av_inner_sz, av_inner_sz)
+            .radius(16.0)
             .center()
             .bg(Color::hex(0x242a38))
-            .child(text(initial, bold(30.0, TEXT)))
+            .child(text(initial, bold(if is_phone { 26.0 } else { 30.0 }, TEXT)))
     };
     let hero_avatar = div()
         .id(avatar_id)
-        .size(88.0, 88.0)
-        .radius(22.0)
+        .size(av_outer, av_outer)
+        .radius(20.0)
         .p(4.0)
         .no_shrink()
         .bg(card_bg)
@@ -1089,8 +1092,10 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         );
     }
 
-    let photo_btn = action_pill(ui, id("pf-photo-btn"), "Change photo", false, false);
+    let photo_btn = (!is_phone).then(|| action_pill(ui, id("pf-photo-btn"), "Change photo", false, false));
     let sign_out_btn = is_registered.then(|| action_pill(ui, id("pf-sign-out"), "Sign out", true, false));
+    let card_pad = if is_phone { (12.0, 16.0, 16.0, 16.0) } else { (14.0, 22.0, 22.0, 22.0) };
+    let av_left = if is_phone { 16.0 } else { 22.0 };
     let hero_card = div()
         .w_full()
         .radius(18.0)
@@ -1104,14 +1109,15 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
                 .child(
                     col()
                         .w_full()
-                        .pad(14.0, 22.0, 22.0, 22.0)
-                        .gap(12.0)
+                        .pad(card_pad.0, card_pad.1, card_pad.2, card_pad.3)
+                        .gap(if is_phone { 10.0 } else { 12.0 })
                         .child(
                             row()
                                 .w_full()
+                                .h(if is_phone { 32.0 } else { 36.0 })
                                 .align_center()
                                 .child(div().grow(1.0))
-                                .child(row().gap(8.0).align_center().child(photo_btn).child_opt(sign_out_btn)),
+                                .child(row().gap(8.0).align_center().child_opt(photo_btn).child_opt(sign_out_btn)),
                         )
                         .child(
                             col()
@@ -1123,39 +1129,41 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
                         ),
                 ),
         )
-        .child(hero_avatar.absolute(Some(banner_h - 46.0), None, None, Some(22.0)));
+        .child(hero_avatar.absolute(Some(banner_h - av_outer * 0.52), None, None, Some(av_left)));
 
-    // Discord Account Binding card
+    // Discord Account Binding row
     let dc_sub = if dc_authed {
         match dc_user.as_ref().map(|u| u.username.as_str()).filter(|s| !s.is_empty()) {
+            Some(u) if is_phone => format!("Bound as @{u}"),
             Some(u) => format!("Bound as @{u} · Syncs profile avatar, banner & account ID."),
             None => "Bound to your Cadenza account.".to_string(),
         }
+    } else if is_phone {
+        "Sign in, sync avatar & playlists".to_string()
     } else {
         "Bind your Discord account to sign in, sync playlists, and pull your avatar & banner.".to_string()
     };
-    let discord_card = card_group().pad(16.0, 16.0, 16.0, 16.0).child(
-        row()
-            .w_full()
-            .gap(13.0)
-            .align_center()
-            .child(super::settings::light_badge("share"))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text("Discord", bold(14.0, TEXT)))
-                    .child(text(dc_sub, font(12.0, TEXT_SECONDARY))),
-            )
-            .child(if dc_authed {
-                action_pill(ui, id("pf-dc-unauth"), "Unbind", true, false)
-            } else {
-                action_pill(ui, id("pf-dc-auth"), if dc_waiting { "Waiting..." } else { "Bind Discord" }, false, !dc_waiting)
-            }),
-    );
+    let dc_row = row()
+        .w_full()
+        .pad(12.0, 14.0, 12.0, 14.0)
+        .gap(12.0)
+        .align_center()
+        .child(super::settings::light_badge("share"))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Discord", bold(14.0, TEXT)))
+                .child(text(dc_sub, font(12.0, TEXT_SECONDARY).lines(if is_phone { 1 } else { 2 }))),
+        )
+        .child(if dc_authed {
+            action_pill(ui, id("pf-dc-unauth"), "Unbind", true, false)
+        } else {
+            action_pill(ui, id("pf-dc-auth"), if dc_waiting { "Waiting..." } else if is_phone { "Bind" } else { "Bind Discord" }, false, !dc_waiting)
+        });
 
-    // Google Account Binding card
+    // Google Account Binding row
     if ui.clicked(id("pf-g-auth")) {
         shell.profiles.confirm_action = None;
         let u = super::settings_prefs::supabase_url(&shell.settings);
@@ -1175,47 +1183,51 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let g_authed = super::settings_prefs::google_connected(&shell.settings);
     let g_name = super::settings_prefs::google_display_name(&shell.settings);
     let g_waiting = shell.onboarding.awaiting_google;
-    let google_card = card_group().pad(16.0, 16.0, 16.0, 16.0).child(
-        row()
-            .w_full()
-            .gap(13.0)
-            .align_center()
-            .child(super::settings::light_badge("google"))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text("Google", bold(14.0, TEXT)))
-                    .child(text(
-                        if g_authed {
-                            if g_name.is_empty() {
-                                "Bound to your Cadenza account.".to_string()
-                            } else {
-                                format!("Bound as {g_name} · Syncs your playlists & account ID.")
-                            }
-                        } else {
-                            "Bind a Google account to sign in and keep playlists synced across devices.".to_string()
-                        },
-                        font(12.0, TEXT_SECONDARY),
-                    )),
-            )
-            .child(if g_authed {
-                action_pill(ui, id("pf-g-unauth"), "Unbind", true, false)
-            } else {
-                row()
-                    .gap(8.0)
-                    .align_center()
-                    .child_if(g_waiting, || action_pill(ui, id("pf-g-cancel"), "Cancel", false, true))
-                    .child(action_pill(
-                        ui,
-                        id("pf-g-auth"),
-                        if g_waiting { "Reopen Browser" } else { "Bind Google" },
-                        false,
-                        true,
-                    ))
-            }),
-    );
+    let g_sub = if g_authed {
+        if g_name.is_empty() {
+            "Bound to your Cadenza account.".to_string()
+        } else if is_phone {
+            format!("Bound as {g_name}")
+        } else {
+            format!("Bound as {g_name} · Syncs your playlists & account ID.")
+        }
+    } else if is_phone {
+        "Sign in & sync playlists".to_string()
+    } else {
+        "Bind a Google account to sign in and keep playlists synced across devices.".to_string()
+    };
+    let google_row = row()
+        .w_full()
+        .pad(12.0, 14.0, 12.0, 14.0)
+        .gap(12.0)
+        .align_center()
+        .child(super::settings::light_badge("google"))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Google", bold(14.0, TEXT)))
+                .child(text(g_sub, font(12.0, TEXT_SECONDARY).lines(if is_phone { 1 } else { 2 }))),
+        )
+        .child(if g_authed {
+            action_pill(ui, id("pf-g-unauth"), "Unbind", true, false)
+        } else {
+            row()
+                .gap(6.0)
+                .align_center()
+                .child_if(g_waiting, || action_pill(ui, id("pf-g-cancel"), "Cancel", false, true))
+                .child(action_pill(
+                    ui,
+                    id("pf-g-auth"),
+                    if g_waiting { "Reopen" } else if is_phone { "Bind" } else { "Bind Google" },
+                    false,
+                    true,
+                ))
+        });
+
+    let discord_card = card_group().child(dc_row).child(super::settings::row_divider()).child(google_row);
+    let google_card = div();
 
     if settings_dirty {
         shell.backend.update_settings(shell.settings.clone());

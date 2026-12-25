@@ -258,11 +258,13 @@ impl SearchPage {
         }
 
         let this: &'a Self = self;
-        let usable = (frame.width - frame.content_x - frame.gutter).max(320.0);
+        let mobile = crate::system::MOBILE || frame.width < 560.0;
+        let usable = (frame.width - frame.content_x - frame.gutter).max(280.0);
         let wide = usable > 760.0;
         let left_w = if wide { (usable * 0.56).min(660.0) } else { usable };
-        let title = text("Search", bold(38.0, TEXT).tracking(-0.04)).margin(0.0, 0.0, 16.0, 0.0);
-        let mut left = col().w(left_w).no_shrink().child(title).child(div().w(FIELD_W.min(left_w)).child(field));
+        let title = text("Search", bold(if mobile { 28.0 } else { 38.0 }, TEXT).tracking(-0.04))
+            .margin(0.0, 0.0, if mobile { 10.0 } else { 16.0 }, 0.0);
+        let mut left = col().w(left_w).no_shrink().child(title).child(div().w(FIELD_W.min(left_w)).no_shrink().child(field));
         let mode_fade = fade_progress(ui, this.mode_at, 0.22);
         let right;
         if query.is_empty() {
@@ -287,7 +289,10 @@ impl SearchPage {
         } else {
             col().w_full().child(left).child_opt(right.map(|r| r.margin(28.0, 0.0, 0.0, 0.0)))
         };
-        let page = col().scroll_y(id("search")).w_full().h_full().pad(top + 16.0, frame.gutter, 140.0, frame.content_x + 8.0).child(body);
+        let top_pad = if mobile { top } else { top + 16.0 };
+        let bot_pad = if mobile { 24.0 } else { 140.0 };
+        let left_pad = if mobile { frame.content_x } else { frame.content_x + 8.0 };
+        let page = col().scroll_y(id("search")).w_full().h_full().pad(top_pad, frame.gutter, bot_pad, left_pad).child(body);
         (page, actions)
     }
 

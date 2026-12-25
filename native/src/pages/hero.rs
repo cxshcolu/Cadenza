@@ -13,8 +13,100 @@ use std::collections::HashSet;
 pub enum HeroAction {
     None,
     Play(SongItem),
+    StartFlow(Vec<SongItem>, String),
     TogglePlay,
     Open(super::Opened),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlowSource {
+    YourTaste,
+    Recommended,
+    Discovery,
+    Throwbacks,
+}
+
+impl FlowSource {
+    const ALL: [Self; 4] = [Self::YourTaste, Self::Recommended, Self::Discovery, Self::Throwbacks];
+    fn label(self) -> &'static str {
+        match self {
+            Self::YourTaste => "Your Taste",
+            Self::Recommended => "Recommended",
+            Self::Discovery => "Discovery Mix",
+            Self::Throwbacks => "Throwbacks",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlowMood {
+    All,
+    Chill,
+    LateNight,
+    Hype,
+    Focus,
+    Rnb,
+    HipHop,
+    Pop,
+    Indie,
+}
+
+impl FlowMood {
+    const ALL: [Self; 9] = [
+        Self::All,
+        Self::Chill,
+        Self::LateNight,
+        Self::Hype,
+        Self::Focus,
+        Self::Rnb,
+        Self::HipHop,
+        Self::Pop,
+        Self::Indie,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Vibes",
+            Self::Chill => "Chill",
+            Self::LateNight => "Late Night",
+            Self::Hype => "Hype",
+            Self::Focus => "Focus",
+            Self::Rnb => "R&B",
+            Self::HipHop => "Hip-Hop",
+            Self::Pop => "Pop",
+            Self::Indie => "Indie",
+        }
+    }
+    fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &[],
+            Self::Chill => &["chill", "lofi", "lo-fi", "acoustic", "soft", "dream", "slow", "calm"],
+            Self::LateNight => &["night", "midnight", "moon", "dark", "after", "r&b", "soul", "sza", "weeknd", "frank", "party"],
+            Self::Hype => &["hype", "remix", "club", "party", "trap", "rage", "carti", "travis", "future", "fast", "up"],
+            Self::Focus => &["focus", "study", "instrumental", "piano", "ambient", "classical", "lofi"],
+            Self::Rnb => &["r&b", "soul", "sza", "chris brown", "usher", "weeknd", "brent", "frank", "summer"],
+            Self::HipHop => &["hip", "rap", "drake", "kendrick", "carti", "future", "travis", "lil", "post malone", "eminem"],
+            Self::Pop => &["pop", "taylor", "ariana", "billie", "sabrina", "bruno", "dua", "newjeans", "k-pop"],
+            Self::Indie => &["indie", "alt", "rock", "arctic", "tame", "clairo", "mac", "cigarettes"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlowFreshness {
+    Familiar,
+    Balanced,
+    Fresh,
+}
+
+impl FlowFreshness {
+    const ALL: [Self; 3] = [Self::Familiar, Self::Balanced, Self::Fresh];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Familiar => "Familiar",
+            Self::Balanced => "Balanced",
+            Self::Fresh => "Mostly New",
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -35,7 +127,14 @@ pub struct Hero {
     spotlights: Vec<SpotlightItem>,
     quick_picks: Vec<SongItem>,
     shuffle_pool: Vec<SongItem>,
+    taste_pool: Vec<SongItem>,
+    rec_pool: Vec<SongItem>,
+    feed_pool: Vec<SongItem>,
     recent_shuffles: Vec<String>,
+    vibe_open: bool,
+    flow_source: FlowSource,
+    flow_mood: FlowMood,
+    flow_freshness: FlowFreshness,
     index: usize,
     built_signature: u64,
     rng: u64,
@@ -48,7 +147,14 @@ impl Hero {
             spotlights: Vec::new(),
             quick_picks: Vec::new(),
             shuffle_pool: Vec::new(),
+            taste_pool: Vec::new(),
+            rec_pool: Vec::new(),
+            feed_pool: Vec::new(),
             recent_shuffles: Vec::new(),
+            vibe_open: false,
+            flow_source: FlowSource::YourTaste,
+            flow_mood: FlowMood::All,
+            flow_freshness: FlowFreshness::Balanced,
             index: 0,
             built_signature: 0,
             rng: 0x9e37_79b9_7f4a_7c15,
@@ -62,8 +168,13 @@ impl Hero {
         }
     }
 
-    pub fn height(_viewport_h: f32) -> f32 {
-        286.0
+    pub fn height(&self, _viewport_h: f32) -> f32 {
+        let base = if crate::system::MOBILE { 268.0 } else { 304.0 };
+        if self.vibe_open {
+            base + if crate::system::MOBILE { 286.0 } else { 224.0 }
+        } else {
+            base
+        }
     }
 
     pub fn sync(&mut self, page: Option<&HomePage>, current: Option<&SongItem>, personal: Personal<'_>, _now: f32) {
@@ -190,7 +301,127 @@ impl Hero {
         self.spotlights = featured.into_iter().collect();
         self.quick_picks = qp;
         self.shuffle_pool = pool;
+        self.taste_pool = personal.gacha.iter().filter(|s| !s.id.is_empty()).cloned().collect();
+        if let Some(rec) = personal.recent {
+            if !self.taste_pool.iter().any(|s| s.id == rec.id) {
+                self.taste_pool.insert(0, rec.clone());
+            }
+        }
+        self.rec_pool = personal
+            .picks
+            .iter()
+            .flat_map(|sec| sec.items.iter().filter_map(as_song))
+            .filter(|s| !s.id.is_empty() && !is_spam_title(&s.title))
+            .cloned()
+            .collect();
+        self.feed_pool = page
+            .map(|p| {
+                p.sections
+                    .iter()
+                    .flat_map(|sec| sec.items.iter().filter_map(as_song))
+                    .filter(|s| !s.id.is_empty() && !is_spam_title(&s.title))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         self.index = 0;
+    }
+
+    fn build_flow_queue(&mut self, cur_id: &str, now: f32) -> Vec<SongItem> {
+        let mut ordered: Vec<SongItem> = Vec::with_capacity(64);
+        let mut seen = HashSet::new();
+        fn push_unique(ordered: &mut Vec<SongItem>, seen: &mut HashSet<String>, list: &[SongItem]) {
+            for s in list {
+                if !s.id.is_empty() && seen.insert(s.id.clone()) {
+                    ordered.push(s.clone());
+                }
+            }
+        }
+        match self.flow_source {
+            FlowSource::YourTaste => {
+                push_unique(&mut ordered, &mut seen, &self.taste_pool);
+                push_unique(&mut ordered, &mut seen, &self.rec_pool);
+                push_unique(&mut ordered, &mut seen, &self.feed_pool);
+            }
+            FlowSource::Recommended => {
+                push_unique(&mut ordered, &mut seen, &self.rec_pool);
+                push_unique(&mut ordered, &mut seen, &self.feed_pool);
+                push_unique(&mut ordered, &mut seen, &self.taste_pool);
+            }
+            FlowSource::Discovery => {
+                // interleave taste + fresh discovery
+                let max_len = self.rec_pool.len().max(self.feed_pool.len()).max(self.taste_pool.len());
+                for i in 0..max_len {
+                    if let Some(s) = self.rec_pool.get(i) {
+                        if seen.insert(s.id.clone()) {
+                            ordered.push(s.clone());
+                        }
+                    }
+                    if let Some(s) = self.feed_pool.get(i) {
+                        if seen.insert(s.id.clone()) {
+                            ordered.push(s.clone());
+                        }
+                    }
+                    if let Some(s) = self.taste_pool.get(i) {
+                        if seen.insert(s.id.clone()) {
+                            ordered.push(s.clone());
+                        }
+                    }
+                }
+            }
+            FlowSource::Throwbacks => {
+                let mut rev_taste = self.taste_pool.clone();
+                rev_taste.reverse();
+                push_unique(&mut ordered, &mut seen, &rev_taste);
+                push_unique(&mut ordered, &mut seen, &self.shuffle_pool);
+            }
+        }
+        if ordered.is_empty() {
+            push_unique(&mut ordered, &mut seen, &self.shuffle_pool);
+            push_unique(&mut ordered, &mut seen, &self.quick_picks);
+        }
+
+        // Apply Freshness preference (Familiar puts taste_pool first; Fresh puts feed/rec first)
+        if self.flow_freshness == FlowFreshness::Fresh {
+            let taste_ids: HashSet<String> = self.taste_pool.iter().map(|s| s.id.clone()).collect();
+            ordered.sort_by_key(|s| if taste_ids.contains(&s.id) { 1u8 } else { 0u8 });
+        } else if self.flow_freshness == FlowFreshness::Familiar {
+            let taste_ids: HashSet<String> = self.taste_pool.iter().map(|s| s.id.clone()).collect();
+            ordered.sort_by_key(|s| if taste_ids.contains(&s.id) { 0u8 } else { 1u8 });
+        }
+
+        // Prioritize tracks matching the chosen Mood / Genre keywords
+        let kws = self.flow_mood.keywords();
+        if !kws.is_empty() {
+            let mut matched = Vec::new();
+            let mut rest = Vec::new();
+            for s in ordered {
+                let hay = format!("{} {}", s.title.to_lowercase(), s.artist_names().to_lowercase());
+                if kws.iter().any(|k| hay.contains(k)) {
+                    matched.push(s);
+                } else {
+                    rest.push(s);
+                }
+            }
+            matched.extend(rest);
+            ordered = matched;
+        }
+
+        // Light Fisher-Yates shuffle within the top window so every Flow start feels fresh
+        let n = ordered.len().min(30);
+        let seed = (now.to_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n as u64);
+        self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(seed | 1);
+        for i in (1..n).rev() {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let j = ((self.rng >> 33) as usize) % (i + 1);
+            ordered.swap(i, j);
+        }
+        // Avoid repeating the currently playing track as #1
+        if ordered.len() > 1 && ordered[0].id == cur_id {
+            ordered.swap(0, 1);
+        }
+        ordered.truncate(30);
+        ordered
     }
 
     pub fn shown_ids(&self) -> HashSet<String> {
@@ -206,42 +437,44 @@ impl Hero {
 
     pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, _playing: bool, _scroll_p: f32, now: f32) -> HeroAction {
         if ui.clicked(id("home-spot-play")) {
+            let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
+            let queue = self.build_flow_queue(cur_id, now);
+            if !queue.is_empty() {
+                let msg = format!("Flow · {} · {}", self.flow_source.label(), self.flow_mood.label());
+                return HeroAction::StartFlow(queue, msg);
+            }
             if let Some(item) = self.spotlights.first() {
-                if current.is_some_and(|c| c.id == item.song.id) {
-                    return HeroAction::TogglePlay;
-                }
                 return HeroAction::Play(item.song.clone());
             }
         }
-        if ui.clicked(id("home-shuffle-mix")) {
-            let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
-            let source: &[SongItem] = if !self.shuffle_pool.is_empty() {
-                &self.shuffle_pool
-            } else {
-                &self.quick_picks
-            };
-            // Prefer tracks that aren't currently playing and weren't just shuffled
-            let mut candidates: Vec<&SongItem> = source
-                .iter()
-                .filter(|s| s.id != cur_id && !self.recent_shuffles.iter().any(|r| r == &s.id))
-                .collect();
-            if candidates.is_empty() {
-                self.recent_shuffles.clear();
-                candidates = source.iter().filter(|s| s.id != cur_id).collect();
-            }
-            if candidates.is_empty() {
-                candidates = source.iter().collect();
-            }
-            if !candidates.is_empty() {
-                let mix_seed = (now.to_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (candidates.len() as u64);
-                self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(mix_seed | 1);
-                let pick = ((self.rng >> 33) as usize) % candidates.len();
-                let chosen = candidates[pick].clone();
-                self.recent_shuffles.push(chosen.id.clone());
-                if self.recent_shuffles.len() > 24 {
-                    self.recent_shuffles.remove(0);
+        if ui.clicked(id("home-shuffle-mix")) || ui.clicked(id("flow-vibe-done")) {
+            self.vibe_open = !self.vibe_open;
+            return HeroAction::None;
+        }
+        if self.vibe_open {
+            for (i, src) in FlowSource::ALL.into_iter().enumerate() {
+                if ui.clicked(id_at("flow-src", i)) {
+                    self.flow_source = src;
                 }
-                return HeroAction::Play(chosen);
+            }
+            for (i, mood) in FlowMood::ALL.into_iter().enumerate() {
+                if ui.clicked(id_at("flow-mood", i)) {
+                    self.flow_mood = mood;
+                }
+            }
+            for (i, fresh) in FlowFreshness::ALL.into_iter().enumerate() {
+                if ui.clicked(id_at("flow-fresh", i)) {
+                    self.flow_freshness = fresh;
+                }
+            }
+            if ui.clicked(id("flow-vibe-apply")) {
+                self.vibe_open = false;
+                let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
+                let queue = self.build_flow_queue(cur_id, now);
+                if !queue.is_empty() {
+                    let msg = format!("Flow · {} · {}", self.flow_source.label(), self.flow_mood.label());
+                    return HeroAction::StartFlow(queue, msg);
+                }
             }
         }
         for (i, song) in self.quick_picks.iter().enumerate() {
@@ -286,7 +519,10 @@ impl Hero {
         time: f32,
         bands: &[f32; 16],
     ) -> El<'a> {
-        let hero_h = Self::height(0.0);
+        let mobile = crate::system::MOBILE || frame.width < 560.0;
+        let top_pad = if mobile { 44.0 } else { 36.0 };
+        let bot_pad = 10.0;
+        let card_h = if mobile { 142.0 } else { 196.0 };
         let acc = crate::theme::accent();
         let active = self.spotlights.first();
         let tint = active
@@ -334,23 +570,29 @@ impl Hero {
             );
             p.scene.stroke(r, 20.0, 1.0, Color::WHITE.with_alpha(if lg { 0.18 } else { 0.08 }));
 
-            let cx = r.right() - (r.w * 0.23).clamp(145.0, 250.0);
-            let cy = r.y + r.h * 0.50;
+            let cx = if mobile {
+                r.right() - 52.0
+            } else {
+                r.right() - (r.w * 0.23).clamp(145.0, 250.0)
+            };
+            let cy = if mobile { r.bottom() - 48.0 } else { r.y + r.h * 0.50 };
 
             // Ambient reactive halo behind the Cadenza emblem
-            let glow_r = 138.0 + 10.0 * breathe + bass * 44.0;
+            let glow_r = if mobile { 78.0 + 5.0 * breathe + bass * 20.0 } else { 138.0 + 10.0 * breathe + bass * 44.0 };
             p.scene.soft(
                 Rect::new(cx - glow_r, cy - glow_r, glow_r * 2.0, glow_r * 2.0),
                 glow_r,
-                96.0,
-                acc.with_alpha(0.12 + 0.04 * breathe + raw_energy * 0.18),
+                if mobile { 54.0 } else { 96.0 },
+                acc.with_alpha((0.12 + 0.04 * breathe + raw_energy * 0.18) * if mobile { 0.65 } else { 1.0 }),
             );
 
-            // Unique Cadenza reactive acoustic light-slab horizon (29 sleek vertical ribbons — NOT dots!)
-            let count = 29i32;
-            let pitch = 10.0_f32;
+            // Unique Cadenza reactive acoustic light-slab horizon (vertical ribbons — NOT dots!)
+            let count = if mobile { 13i32 } else { 29i32 };
+            let pitch = if mobile { 7.0_f32 } else { 10.0_f32 };
             let total_w = (count - 1) as f32 * pitch;
             let x0 = cx - total_w * 0.5;
+            let alpha_scale = if mobile { 0.30 } else { 1.0 };
+            let h_scale = if mobile { 0.48 } else { 1.0 };
             for i in 0..count {
                 let nx = (i as f32 / (count - 1) as f32) * 2.0 - 1.0;
                 let dist = nx.abs();
@@ -361,17 +603,17 @@ impl Hero {
 
                 let wave_h = if playing {
                     let ripple = ((time * 3.4 - dist * 5.2).sin() * 0.5 + 0.5) * 14.0;
-                    (20.0 + env * (42.0 + b * 104.0 + ripple)) * center_pocket
+                    (20.0 + env * (42.0 + b * 104.0 + ripple)) * center_pocket * h_scale
                 } else {
                     let calm = ((time * 1.15 - dist * 3.4).sin() * 0.5 + 0.5) * 10.0;
-                    (15.0 + env * (42.0 + calm)) * center_pocket
+                    (15.0 + env * (42.0 + calm)) * center_pocket * h_scale
                 };
 
                 let slab_w = 2.6 + env * 1.2;
                 let bx = x0 + i as f32 * pitch - slab_w * 0.5;
                 let by = cy - wave_h * 0.5;
                 let col = acc.lerp(Color::WHITE, (0.20 + 0.45 * env + b * 0.30).clamp(0.0, 0.85));
-                let alpha = ((0.14 + 0.38 * env + b * 0.38) * (0.45 + 0.55 * center_pocket)).clamp(0.0, 0.88);
+                let alpha = ((0.14 + 0.38 * env + b * 0.38) * (0.45 + 0.55 * center_pocket) * alpha_scale).clamp(0.0, 0.88);
                 p.scene.fill(
                     Rect::new(bx, by, slab_w, wave_h),
                     slab_w * 0.5,
@@ -387,80 +629,99 @@ impl Hero {
         .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
         // Authentic Cadenza Logo emblem floating at the heart of the reactive acoustic wave
-        let card_h = hero_h - 56.0;
         let logo_scale = 1.0 + 0.025 * breathe + bass * 0.11;
         let logo_col = acc.lerp(Color::WHITE, (0.55 + raw_energy * 0.35).clamp(0.0, 0.96));
-        let cadenza_emblem = row()
-            .size(116.0, 116.0)
-            .center()
-            .absolute(Some(card_h * 0.50 - 58.0), Some((emblem_right - 12.0).max(22.0)), None, None)
-            .scale(logo_scale)
-            .child(icon("cadenza", 96.0, logo_col.with_alpha(0.88 + 0.12 * raw_energy)));
-
-        let is_cur = active.is_some_and(|spot| current.is_some_and(|c| c.id == spot.song.id));
-        let is_playing = is_cur && playing;
+        let cadenza_emblem = if mobile {
+            row()
+                .size(48.0, 48.0)
+                .center()
+                .absolute(None, Some(18.0), Some(22.0), None)
+                .scale(logo_scale)
+                .child(icon("cadenza", 40.0, logo_col.with_alpha(0.36 + 0.18 * raw_energy)))
+        } else {
+            row()
+                .size(116.0, 116.0)
+                .center()
+                .absolute(Some(card_h * 0.50 - 58.0), Some((emblem_right - 12.0).max(22.0)), None, None)
+                .scale(logo_scale)
+                .child(icon("cadenza", 96.0, logo_col.with_alpha(0.88 + 0.12 * raw_energy)))
+        };
 
         let play_id = id("home-spot-play");
         let ph = hover(ui, play_id);
         let ps = bounce(ui, play_id, 1.03, 0.95);
         let play_btn = row()
             .id(play_id)
-            .h(42.0)
-            .px(24.0)
-            .gap(9.0)
+            .h(if mobile { 38.0 } else { 42.0 })
+            .px(if mobile { 18.0 } else { 24.0 })
+            .gap(8.0)
             .radius(11.0)
             .align_center()
             .no_shrink()
             .bg(acc.lerp(Color::WHITE, 0.12 * ph))
             .scale(ps)
-            .child(icon(if is_playing { "pause" } else { "play" }, 14.0, BG))
-            .child(text(if is_playing { "Pause" } else { "Play Flow" }, bold(14.0, BG)));
+            .child(icon("play", 13.5, BG))
+            .child(text("Play Flow", bold(if mobile { 13.5 } else { 14.0 }, BG)));
 
         let mix_id = id("home-shuffle-mix");
         let mix_h = hover(ui, mix_id);
         let mix_s = bounce(ui, mix_id, 1.03, 0.96);
         let mut mix_btn = row()
             .id(mix_id)
-            .h(42.0)
-            .px(18.0)
-            .gap(8.0)
+            .h(if mobile { 38.0 } else { 42.0 })
+            .px(if mobile { 14.0 } else { 18.0 })
+            .gap(7.0)
             .radius(11.0)
             .align_center()
             .no_shrink()
-            .bg(if lg { Color::WHITE.with_alpha(0.10 + 0.08 * mix_h) } else { SURFACE.lerp(Color::WHITE, 0.08 + 0.08 * mix_h) })
-            .stroke(1.0, if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.10) })
+            .bg(if self.vibe_open {
+                acc.with_alpha(0.22)
+            } else if lg {
+                Color::WHITE.with_alpha(0.10 + 0.08 * mix_h)
+            } else {
+                SURFACE.lerp(Color::WHITE, 0.08 + 0.08 * mix_h)
+            })
+            .stroke(
+                1.0,
+                if self.vibe_open {
+                    acc.with_alpha(0.65)
+                } else if lg {
+                    crate::theme::liquid_rim()
+                } else {
+                    Color::WHITE.with_alpha(0.10)
+                },
+            )
             .scale(mix_s)
-            .child(icon("shuffle", 14.5, TEXT))
-            .child(text("Shuffle", bold(13.5, TEXT)));
-        if lg {
+            .child(icon("sparkles", 14.0, if self.vibe_open { acc } else { TEXT }))
+            .child(text(if mobile { "Vibe" } else { "Switch Vibe" }, bold(13.5, if self.vibe_open { acc } else { TEXT })));
+        if lg && !self.vibe_open {
             mix_btn = mix_btn.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat());
         }
 
+        let flow_desc = if mobile {
+            format!("{} · {}", self.flow_source.label(), self.flow_mood.label())
+        } else {
+            format!(
+                "Endless music tuned to your taste · {} · {}",
+                self.flow_source.label(),
+                self.flow_mood.label()
+            )
+        };
+        let title_size = if mobile { 28.0 } else { 42.0 };
         let left_stage = col()
             .w_full()
             .h_full()
             .justify_center()
-            .gap(12.0)
-            .pad(24.0, 28.0, 24.0, 32.0)
-            .child(
-                row()
-                    .gap(7.0)
-                    .align_center()
-                    .child(div().size(6.0, 6.0).radius(3.0).bg(acc))
-                    .child(text(self.greeting.clone(), bold(12.5, TEXT_SECONDARY).tracking(0.01))),
+            .gap(if mobile { 6.0 } else { 10.0 })
+            .pad(
+                if mobile { 14.0 } else { 24.0 },
+                if mobile { 16.0 } else { 28.0 },
+                if mobile { 14.0 } else { 24.0 },
+                if mobile { 18.0 } else { 32.0 },
             )
-            .child(
-                row()
-                    .gap(12.0)
-                    .align_end()
-                    .child(text("Cadenza", bold(44.0, TEXT).tracking(-0.045).line_height(1.0)))
-                    .child(text("Flow", bold(44.0, acc).tracking(-0.045).line_height(1.0))),
-            )
-            .child(
-                text("An endless stream tuned to your listening history and taste.", font(13.5, TEXT_SECONDARY))
-                    .max_w(420.0),
-            )
-            .child(row().gap(10.0).align_center().margin(6.0, 0.0, 0.0, 0.0).child(play_btn).child(mix_btn));
+            .child(text("Flow", bold(title_size, TEXT).tracking(-0.045).line_height(1.0)))
+            .child(text(flow_desc, font(if mobile { 12.5 } else { 13.5 }, TEXT_SECONDARY).lines(1)).max_w(440.0))
+            .child(row().gap(10.0).align_center().margin(if mobile { 6.0 } else { 8.0 }, 0.0, 0.0, 0.0).child(play_btn).child(mix_btn));
 
         let mut banner_card = div()
             .w_full()
@@ -475,12 +736,96 @@ impl Hero {
             banner_card = banner_card.glass(crate::theme::liquid_blur() * 0.6, crate::theme::liquid_sat());
         }
 
-        div()
+        // Greeting header cleanly ABOVE the Flow card so it never truncates or crowds the banner
+        let greeting_header = row()
             .w_full()
-            .h(hero_h)
+            .align_center()
+            .margin(0.0, 0.0, 12.0, 2.0)
+            .child(text(self.greeting.clone(), bold(if mobile { 21.0 } else { 24.0 }, TEXT).tracking(-0.03).lines(2)));
+
+        // Expandable Switch Vibe settings panel for Flow recommendations
+        let vibe_panel = self.vibe_open.then(|| {
+            let chip = |ui: &mut Ui, me: crate::ui::Id, label: &'static str, active: bool| {
+                let h = hover(ui, me);
+                row()
+                    .id(me)
+                    .h(30.0)
+                    .px(11.0)
+                    .radius(9.0)
+                    .center()
+                    .no_shrink()
+                    .bg(if active { acc } else { Color::WHITE.with_alpha(0.07 + 0.07 * h) })
+                    .child(text(label, bold(12.0, if active { BG } else { TEXT_SECONDARY.lerp(TEXT, h) })))
+            };
+            let mut src_row = row().w_full().wrap().gap(6.0);
+            for (i, src) in FlowSource::ALL.into_iter().enumerate() {
+                src_row = src_row.child(chip(ui, id_at("flow-src", i), src.label(), self.flow_source == src));
+            }
+            let mut mood_row = row().w_full().wrap().gap(6.0);
+            for (i, mood) in FlowMood::ALL.into_iter().enumerate() {
+                mood_row = mood_row.child(chip(ui, id_at("flow-mood", i), mood.label(), self.flow_mood == mood));
+            }
+            let mut fresh_row = row().w_full().wrap().gap(6.0);
+            for (i, fresh) in FlowFreshness::ALL.into_iter().enumerate() {
+                fresh_row = fresh_row.child(chip(ui, id_at("flow-fresh", i), fresh.label(), self.flow_freshness == fresh));
+            }
+            let apply_h = hover(ui, id("flow-vibe-apply"));
+            let mut card = col()
+                .w_full()
+                .p(16.0)
+                .gap(10.0)
+                .radius(18.0)
+                .margin(10.0, 0.0, 0.0, 0.0)
+                .bg(if lg { Color::hex(0x131722).with_alpha(0.76) } else { SURFACE.with_alpha(0.95) })
+                .stroke(1.0, if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.10) })
+                .child(text("SOURCE", bold(10.5, TEXT_SECONDARY).tracking(0.08)))
+                .child(src_row)
+                .child(text("MOOD & GENRE", bold(10.5, TEXT_SECONDARY).tracking(0.08)).margin(2.0, 0.0, 0.0, 0.0))
+                .child(mood_row)
+                .child(text("DISCOVERY BALANCE", bold(10.5, TEXT_SECONDARY).tracking(0.08)).margin(2.0, 0.0, 0.0, 0.0))
+                .child(fresh_row)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .align_center()
+                        .margin(4.0, 0.0, 0.0, 0.0)
+                        .child(
+                            row()
+                                .id(id("flow-vibe-done"))
+                                .h(34.0)
+                                .px(14.0)
+                                .radius(10.0)
+                                .center()
+                                .bg(Color::WHITE.with_alpha(0.07))
+                                .child(text("Close", bold(12.5, TEXT_SECONDARY))),
+                        )
+                        .child(
+                            row()
+                                .id(id("flow-vibe-apply"))
+                                .h(34.0)
+                                .px(16.0)
+                                .gap(6.0)
+                                .radius(10.0)
+                                .center()
+                                .bg(acc.lerp(Color::WHITE, 0.10 * apply_h))
+                                .child(icon("play", 11.5, BG))
+                                .child(text("Play This Vibe", bold(12.5, BG))),
+                        ),
+                );
+            if lg {
+                card = card.glass(crate::theme::liquid_blur().min(16.0), crate::theme::liquid_sat()).clip();
+            }
+            card
+        });
+
+        col()
+            .w_full()
             .no_shrink()
-            .pad(44.0, frame.gutter, 12.0, frame.content_x)
+            .pad(top_pad, frame.gutter, bot_pad, frame.content_x)
+            .child(greeting_header)
             .child(banner_card)
+            .child_opt(vibe_panel)
     }
 }
 

@@ -60,8 +60,14 @@ pub struct Discord {
     user: Arc<std::sync::Mutex<Option<DiscordUser>>>,
 }
 
+type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 impl Discord {
     pub fn start(client_id: String) -> Self {
+        Self::start_with_log(client_id, Arc::new(|_| {}))
+    }
+
+    pub fn start_with_log(client_id: String, log: LogFn) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(AtomicU8::new(0));
         let user = Arc::new(std::sync::Mutex::new(None));
@@ -69,7 +75,7 @@ impl Discord {
         let shared_user = user.clone();
         let _ = std::thread::Builder::new()
             .name("cadenza-discord".into())
-            .spawn(move || run(rx, client_id, shared, shared_user));
+            .spawn(move || run(rx, client_id, shared, shared_user, log));
         Self { tx, status, user }
     }
 
@@ -95,7 +101,7 @@ impl Discord {
     }
 }
 
-fn run(rx: Receiver<Msg>, mut client_id: String, status: Arc<AtomicU8>, user_slot: Arc<std::sync::Mutex<Option<DiscordUser>>>) {
+fn run(rx: Receiver<Msg>, mut client_id: String, status: Arc<AtomicU8>, user_slot: Arc<std::sync::Mutex<Option<DiscordUser>>>, _log: LogFn) {
     let mut wanted: Option<Activity> = None;
     let mut sent: Option<Option<Activity>> = None;
     let mut pipe: Option<Pipe> = None;
@@ -291,6 +297,63 @@ fn connect(client_id: &str) -> Option<(Pipe, Option<DiscordUser>)> {
 pub const OAUTH_PORT: u16 = 48271;
 pub const OAUTH_REDIRECT: &str = "http://127.0.0.1:48271/callback";
 
+pub enum DesktopAuthResult {
+    Authorized(DiscordUser),
+    Denied,
+    NotAvailable,
+}
+
+/// Triggers Discord's native in-app Authorize dialog directly over local IPC (no browser).
+/// Falls back cleanly to `NotAvailable` if the Discord desktop app isn't running or rejects IPC auth.
+pub fn authorize_in_discord_app(client_id: &str) -> DesktopAuthResult {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return DesktopAuthResult::NotAvailable;
+    }
+    let Some((mut pipe, ready_user)) = connect(cid) else {
+        return DesktopAuthResult::NotAvailable;
+    };
+    let Some(user) = ready_user else {
+        return DesktopAuthResult::NotAvailable;
+    };
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let payload = json!({
+        "cmd": "AUTHORIZE",
+        "args": {
+            "client_id": cid,
+            "scopes": ["identify"],
+        },
+        "nonce": nonce,
+    });
+    if pipe.send(1, &payload).is_err() {
+        return DesktopAuthResult::NotAvailable;
+    }
+    loop {
+        let Ok(resp) = pipe.receive() else {
+            return DesktopAuthResult::NotAvailable;
+        };
+        if resp.get("nonce").and_then(Value::as_str) != Some(nonce.as_str()) {
+            continue;
+        }
+        if resp.get("evt").and_then(Value::as_str) == Some("ERROR") {
+            let msg = resp
+                .pointer("/data/message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let code = resp.pointer("/data/code").and_then(Value::as_i64).unwrap_or(0);
+            if code == 5000 || msg.contains("denied") || msg.contains("cancel") {
+                return DesktopAuthResult::Denied;
+            }
+            return DesktopAuthResult::NotAvailable;
+        }
+        if resp.pointer("/data/code").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+            return DesktopAuthResult::Authorized(user);
+        }
+        return DesktopAuthResult::NotAvailable;
+    }
+}
+
 pub fn authorize_url(client_id: &str) -> String {
     format!(
         "https://discord.com/oauth2/authorize?client_id={}&response_type=token&redirect_uri=http%3A%2F%2F127.0.0.1%3A{}%2Fcallback&scope=identify&prompt=consent",
@@ -300,16 +363,32 @@ pub fn authorize_url(client_id: &str) -> String {
 }
 
 pub async fn fetch_me(http: &reqwest::Client, access_token: &str) -> Result<DiscordUser, String> {
-    let resp = http
-        .get("https://discord.com/api/v10/users/@me")
-        .header("Authorization", format!("Bearer {}", access_token.trim()))
-        .header("User-Agent", "Cadenza")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| "Couldn't reach Discord to fetch your profile.".to_string())?;
+    // Retry on transient network errors (Android suspends background sockets while Chrome is in foreground during OAuth)
+    let mut resp = None;
+    let mut last_err = String::new();
+    for attempt in 0..6u64 {
+        match http
+            .get("https://discord.com/api/v10/users/@me")
+            .header("Authorization", format!("Bearer {}", access_token.trim()))
+            .header("User-Agent", "Cadenza")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                tokio::time::sleep(Duration::from_millis(600 * (attempt + 1))).await;
+            }
+        }
+    }
+    let resp = resp.ok_or_else(|| format!("Couldn't reach Discord to fetch your profile ({last_err})."))?;
     if !resp.status().is_success() {
-        return Err("Discord rejected the authorization token. Try authorizing again.".into());
+        let code = resp.status().as_u16();
+        return Err(format!("Discord rejected the authorization token (HTTP {code}). Try authorizing again."));
     }
     let u: Value = resp.json().await.map_err(|_| "Discord sent an unexpected profile reply.".to_string())?;
     parse_user_obj(&u).ok_or_else(|| "Couldn't read your Discord profile.".to_string())

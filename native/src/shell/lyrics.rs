@@ -93,6 +93,25 @@ pub(crate) fn sung_text(state: &LyricsState, position: f64) -> Option<&str> {
     visible(&found.lines).nth(i).map(|l| l.text.as_str())
 }
 
+// the upcoming lyric line right after the currently sung line, for inline preview under cover/video
+pub(crate) fn next_sung_text(state: &LyricsState, position: f64) -> Option<&str> {
+    let LyricsState::Found(found) = state else { return None };
+    let i = sung_line(state, position)?;
+    visible(&found.lines).nth(i + 1).map(|l| l.text.as_str())
+}
+
+// vocal alignment (Left = voice 1, Right = voice 2, Center = chorus/solo) for duet-aware inline lyrics
+pub(crate) fn caption_align(state: &LyricsState, position: f64, offset: usize) -> Align {
+    let LyricsState::Found(found) = state else { return Align::Center };
+    if !found.has_duet {
+        return Align::Center;
+    }
+    let Some(i) = sung_line(state, position) else { return Align::Center };
+    let lines: Vec<&LyricLine> = visible(&found.lines).collect();
+    let Some(line) = lines.get(i + offset) else { return Align::Center };
+    side_of(line, right_to_left(&lines))
+}
+
 // karaoke-synced video caption with smooth word-by-word fill, optional adlibs (backing vocals), custom color, and optional romanization/translation
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn video_caption<'a>(
@@ -167,8 +186,9 @@ pub(crate) fn video_caption<'a>(
     if mem.busy {
         ui.keep_moving();
     }
+    let align = if found.has_duet { side_of(line, right_to_left(&lines)) } else { Align::Center };
     let main_style = bold(size, color).line_height(1.22).tracking(-0.025).lines(2);
-    let main_body = sung_words(lead_text, Align::Center, main_style, frame, 1.0, bloom_shader, high_bloom, true, None);
+    let main_body = sung_words(lead_text, align, main_style, frame, 1.0, bloom_shader, high_bloom, true, None);
 
     // adlibs / backing vocals smoothly grow in and fill right underneath the main caption
     let backing_el = if show_adlibs {
@@ -188,7 +208,7 @@ pub(crate) fn video_caption<'a>(
                 ui.keep_moving();
             }
             let b_style = bold(b_size, color.with_alpha(0.90)).line_height(1.2).lines(2);
-            let b_body = sung_words(Cow::Owned(bl.text.clone()), Align::Center, b_style, b_frame, 1.0, None, false, false, None);
+            let b_body = sung_words(Cow::Owned(bl.text.clone()), align, b_style, b_frame, 1.0, None, false, false, None);
             div().w_full().margin(4.0 * backing_pres, 0.0, 0.0, 0.0).opacity(backing_pres).child(b_body)
         })
     } else {
@@ -206,7 +226,7 @@ pub(crate) fn video_caption<'a>(
                 ui.keep_moving();
             }
             let r_style = font(r_size, color).line_height(1.24).lines(1);
-            sung_words(Cow::Borrowed(r), Align::Center, r_style, r_frame, 1.0, None, false, false, None)
+            sung_words(Cow::Borrowed(r), align, r_style, r_frame, 1.0, None, false, false, None)
                 .margin(4.0, 0.0, 0.0, 0.0)
                 .opacity(0.82)
         })
@@ -214,7 +234,7 @@ pub(crate) fn video_caption<'a>(
         None
     };
 
-    Some(col().w_full().align_center().child(main_body).child_opt(backing_el).child_opt(sub_el))
+    Some(col().w_full().child(main_body).child_opt(backing_el).child_opt(sub_el))
 }
 
 // checks if the user clicked any synced lyric line so playback can jump straight to that timestamp

@@ -52,6 +52,11 @@ pub enum Action {
     Menu(usize, bool),
     // adds a song directly to this editable playlist
     AddSong(SongItem),
+    // offline downloads for the whole playlist
+    DownloadPlaylist,
+    RemovePlaylistDownloads,
+    // tapped (not dragged) the 3-bar reorder handle
+    GripHint,
     // playlist burger-menu settings (mirrors Library's 3-dot menu)
     EditDetails,
     AddAllToQueue,
@@ -167,6 +172,8 @@ impl CollectionPage {
         drag: &Reorder,
         library: Option<&LibrarySnapshot>,
         local_tracks: &[LocalTrack],
+        downloaded_ids: &HashSet<String>,
+        hide_hero_cover: bool,
     ) -> (El<'a>, Action) {
         let mut action = Action::None;
         if ui.clicked(id("collection-back")) {
@@ -177,6 +184,16 @@ impl CollectionPage {
         }
         if ui.clicked(id("collection-shuffle")) {
             action = Action::Shuffle;
+        }
+        if ui.clicked(id("collection-download")) {
+            let all_dl = self.loaded.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|c| {
+                !c.songs.is_empty() && c.songs.iter().all(|s| downloaded_ids.contains(&s.id))
+            });
+            action = if all_dl {
+                Action::RemovePlaylistDownloads
+            } else {
+                Action::DownloadPlaylist
+            };
         }
         if ui.clicked(id("collection-retry")) {
             action = Action::Retry;
@@ -196,6 +213,12 @@ impl CollectionPage {
             if ui.clicked(id("col-menu-scrim")) || ui.clicked(id("col-menu-close")) {
                 self.menu_open = false;
                 self.delete_armed = false;
+            } else if ui.clicked(id("col-menu-dl")) {
+                self.menu_open = false;
+                action = Action::DownloadPlaylist;
+            } else if ui.clicked(id("col-menu-rm-dl")) {
+                self.menu_open = false;
+                action = Action::RemovePlaylistDownloads;
             } else if ui.clicked(id("col-menu-edit")) {
                 self.menu_open = false;
                 action = Action::EditDetails;
@@ -299,13 +322,19 @@ impl CollectionPage {
         };
 
         let this: &'a Self = self;
+        let mobile = crate::system::MOBILE || area.w < 560.0;
         let accent = crate::theme::accent();
         let liquid = crate::theme::is_liquid_glass();
+        let emerald = Color::hex(0x34d399);
         let (title, subtitle) = match this.collection() {
             Some(c) => (c.title.as_str(), c.subtitle.as_str()),
             None => (this.opened.title.as_str(), ""),
         };
         let song_count = this.songs().len();
+        let eligible_count = this.songs().iter().filter(|s| s.source.is_none()).count();
+        let downloaded_count = this.songs().iter().filter(|s| downloaded_ids.contains(&s.id)).count();
+        let all_downloaded = eligible_count > 0 && downloaded_count >= eligible_count;
+        let is_downloads_page = matches!(&this.opened.id, crate::backend::CollectionId::Playlist(p) if p == crate::backend::LOCAL_DOWNLOADS_ID);
         let total_secs: i64 = this.songs().iter().filter_map(|s| s.duration).sum();
         let sub_is_count = subtitle.ends_with(" song") || subtitle.ends_with(" songs");
         let meta_line = if song_count == 0 {
@@ -319,31 +348,51 @@ impl CollectionPage {
             } else {
                 String::new()
             };
+            let dl_str = if !is_downloads_page && downloaded_count > 0 {
+                format!("{downloaded_count} saved")
+            } else {
+                String::new()
+            };
             let show_sub = !subtitle.is_empty() && !sub_is_count;
-            match (show_sub, !dur_str.is_empty()) {
-                (true, true) => format!("{subtitle}  ·  {count_str}  ·  {dur_str}"),
-                (true, false) => format!("{subtitle}  ·  {count_str}"),
-                (false, true) => format!("{count_str}  ·  {dur_str}"),
-                (false, false) => count_str,
+            let mut parts: Vec<String> = Vec::new();
+            if show_sub {
+                parts.push(subtitle.to_string());
             }
+            parts.push(count_str);
+            if !dur_str.is_empty() {
+                parts.push(dur_str);
+            }
+            if !dl_str.is_empty() {
+                parts.push(dl_str);
+            }
+            parts.join("  ·  ")
         };
 
         let mine = this.songs().iter().any(|s| Some(s.id.as_str()) == playing);
         let sounding_here = mine && sounding;
 
-        let cover_img = this.cover().and_then(|u| covers.get(u, COVER_SIZE, COVER_SIZE));
-        let cover_art = div()
-            .size(COVER_SIZE, COVER_SIZE)
-            .no_shrink()
-            .radius(16.0)
-            .bg(SURFACE)
-            .stroke(1.0, Color::WHITE.with_alpha(0.12))
-            .shadow(14.0, 36.0, Color::BLACK.with_alpha(0.45))
-            .clip()
-            .child_opt(cover_img.map(|img| image(img).size(COVER_SIZE, COVER_SIZE)))
-            .child_if(cover_img.is_none(), || {
-                div().w_full().h_full().center().child(icon("music", 46.0, TEXT_TERTIARY))
-            });
+        let cover_sz = if mobile { 152.0 } else { COVER_SIZE };
+        let cover_rad = if mobile { 14.0 } else { 16.0 };
+        let cover_img = this.cover().and_then(|u| covers.get(u, cover_sz, cover_sz));
+        let base_cover = if let Some(mix_num) = super::home::daily_mix_number(title) {
+            super::home::daily_mix_cover(mix_num, cover_img, cover_sz, cover_rad, 0.0)
+        } else {
+            div()
+                .size(cover_sz, cover_sz)
+                .no_shrink()
+                .radius(cover_rad)
+                .bg(SURFACE)
+                .stroke(1.0, Color::WHITE.with_alpha(0.12))
+                .shadow(14.0, 36.0, Color::BLACK.with_alpha(0.45))
+                .clip()
+                .child_opt(cover_img.map(|img| image(img).size(cover_sz, cover_sz)))
+                .child_if(cover_img.is_none(), || {
+                    div().w_full().h_full().center().child(icon(if is_downloads_page { "download" } else { "music" }, if mobile { 38.0 } else { 46.0 }, if is_downloads_page { emerald } else { TEXT_TERTIARY }))
+                })
+        };
+        let cover_art = base_cover
+            .id(id("collection-hero-art"))
+            .opacity(if hide_hero_cover { 0.0 } else { 1.0 });
 
         let play_id = id("collection-play");
         let play_lit = hover(ui, play_id);
@@ -352,9 +401,10 @@ impl CollectionPage {
         let play_btn = row()
             .id(play_id)
             .h(40.0)
-            .px(22.0)
+            .px(if mobile { 20.0 } else { 22.0 })
             .gap(8.0)
             .align_center()
+            .no_shrink()
             .radius(11.0)
             .bg(accent.lerp(Color::WHITE, 0.12 * play_lit))
             .scale(play_press)
@@ -364,52 +414,155 @@ impl CollectionPage {
         let shuffle_id = id("collection-shuffle");
         let shuffle_lit = hover(ui, shuffle_id);
         let shuffle_press = bounce(ui, shuffle_id, 1.03, 0.95);
-        let mut shuffle_btn = row()
-            .id(shuffle_id)
-            .h(40.0)
-            .px(18.0)
-            .gap(8.0)
-            .align_center()
-            .radius(11.0)
-            .bg(if liquid { Color::WHITE.with_alpha(0.09 + 0.08 * shuffle_lit) } else { SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * shuffle_lit) })
-            .stroke(1.0, Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * shuffle_lit } else { 0.12 + 0.10 * shuffle_lit }))
-            .scale(shuffle_press)
-            .child(icon("shuffle", 15.0, TEXT))
-            .child(text("Shuffle", bold(13.5, TEXT)));
+        let mut shuffle_btn = if mobile {
+            row()
+                .id(shuffle_id)
+                .size(40.0, 40.0)
+                .center()
+                .no_shrink()
+                .radius(11.0)
+                .bg(if liquid { Color::WHITE.with_alpha(0.09 + 0.08 * shuffle_lit) } else { SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * shuffle_lit) })
+                .stroke(1.0, Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * shuffle_lit } else { 0.12 + 0.10 * shuffle_lit }))
+                .scale(shuffle_press)
+                .child(icon("shuffle", 16.0, TEXT))
+        } else {
+            row()
+                .id(shuffle_id)
+                .h(40.0)
+                .px(18.0)
+                .gap(8.0)
+                .align_center()
+                .radius(11.0)
+                .bg(if liquid { Color::WHITE.with_alpha(0.09 + 0.08 * shuffle_lit) } else { SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * shuffle_lit) })
+                .stroke(1.0, Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * shuffle_lit } else { 0.12 + 0.10 * shuffle_lit }))
+                .scale(shuffle_press)
+                .child(icon("shuffle", 15.0, TEXT))
+                .child(text("Shuffle", bold(13.5, TEXT)))
+        };
         if liquid {
             shuffle_btn = shuffle_btn.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
         }
+
+        let dl_btn = if eligible_count > 0 && !is_downloads_page {
+            let dl_id = id("collection-download");
+            let dl_lit = hover(ui, dl_id);
+            let dl_press = bounce(ui, dl_id, 1.03, 0.95);
+            let fg = if all_downloaded { emerald } else { TEXT };
+            let mut btn = if mobile {
+                row()
+                    .id(dl_id)
+                    .size(40.0, 40.0)
+                    .center()
+                    .no_shrink()
+                    .radius(11.0)
+                    .bg(if all_downloaded {
+                        emerald.with_alpha(0.18 + 0.06 * dl_lit)
+                    } else if liquid {
+                        Color::WHITE.with_alpha(0.09 + 0.08 * dl_lit)
+                    } else {
+                        SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * dl_lit)
+                    })
+                    .stroke(
+                        1.0,
+                        if all_downloaded {
+                            emerald.with_alpha(0.55)
+                        } else {
+                            Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * dl_lit } else { 0.12 + 0.10 * dl_lit })
+                        },
+                    )
+                    .scale(dl_press)
+                    .child(icon(if all_downloaded { "check" } else { "download" }, 16.0, fg))
+            } else {
+                row()
+                    .id(dl_id)
+                    .h(40.0)
+                    .px(16.0)
+                    .gap(7.0)
+                    .align_center()
+                    .radius(11.0)
+                    .bg(if all_downloaded {
+                        emerald.with_alpha(0.18 + 0.06 * dl_lit)
+                    } else if liquid {
+                        Color::WHITE.with_alpha(0.09 + 0.08 * dl_lit)
+                    } else {
+                        SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * dl_lit)
+                    })
+                    .stroke(
+                        1.0,
+                        if all_downloaded {
+                            emerald.with_alpha(0.55)
+                        } else {
+                            Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * dl_lit } else { 0.12 + 0.10 * dl_lit })
+                        },
+                    )
+                    .scale(dl_press)
+                    .child(icon(if all_downloaded { "check" } else { "download" }, 14.5, fg))
+                    .child(text(if all_downloaded { "Downloaded" } else { "Download" }, bold(13.5, fg)))
+            };
+            if liquid && !all_downloaded {
+                btn = btn.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
+            }
+            Some(btn)
+        } else {
+            None
+        };
 
         let add_btn = if this.editable {
             let add_id = id("collection-add-toggle");
             let add_lit = hover(ui, add_id);
             let add_press = bounce(ui, add_id, 1.03, 0.95);
             let active = this.add_open;
-            let mut btn = row()
-                .id(add_id)
-                .h(40.0)
-                .px(16.0)
-                .gap(7.0)
-                .align_center()
-                .radius(11.0)
-                .bg(if active {
-                    accent.with_alpha(0.22)
-                } else if liquid {
-                    Color::WHITE.with_alpha(0.09 + 0.08 * add_lit)
-                } else {
-                    SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * add_lit)
-                })
-                .stroke(
-                    1.0,
-                    if active {
-                        accent.with_alpha(0.55)
+            let mut btn = if mobile {
+                row()
+                    .id(add_id)
+                    .size(40.0, 40.0)
+                    .center()
+                    .no_shrink()
+                    .radius(11.0)
+                    .bg(if active {
+                        accent.with_alpha(0.22)
+                    } else if liquid {
+                        Color::WHITE.with_alpha(0.09 + 0.08 * add_lit)
                     } else {
-                        Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * add_lit } else { 0.12 + 0.10 * add_lit })
-                    },
-                )
-                .scale(add_press)
-                .child(icon(if active { "close" } else { "plus" }, 13.5, if active { accent } else { TEXT }))
-                .child(text(if active { "Done" } else { "Add songs" }, bold(13.5, if active { accent } else { TEXT })));
+                        SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * add_lit)
+                    })
+                    .stroke(
+                        1.0,
+                        if active {
+                            accent.with_alpha(0.55)
+                        } else {
+                            Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * add_lit } else { 0.12 + 0.10 * add_lit })
+                        },
+                    )
+                    .scale(add_press)
+                    .child(icon(if active { "close" } else { "plus" }, 16.0, if active { accent } else { TEXT }))
+            } else {
+                row()
+                    .id(add_id)
+                    .h(40.0)
+                    .px(16.0)
+                    .gap(7.0)
+                    .align_center()
+                    .radius(11.0)
+                    .bg(if active {
+                        accent.with_alpha(0.22)
+                    } else if liquid {
+                        Color::WHITE.with_alpha(0.09 + 0.08 * add_lit)
+                    } else {
+                        SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * add_lit)
+                    })
+                    .stroke(
+                        1.0,
+                        if active {
+                            accent.with_alpha(0.55)
+                        } else {
+                            Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * add_lit } else { 0.12 + 0.10 * add_lit })
+                        },
+                    )
+                    .scale(add_press)
+                    .child(icon(if active { "close" } else { "plus" }, 13.5, if active { accent } else { TEXT }))
+                    .child(text(if active { "Done" } else { "Add songs" }, bold(13.5, if active { accent } else { TEXT })))
+            };
             if liquid && !active {
                 btn = btn.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
             }
@@ -454,34 +607,56 @@ impl CollectionPage {
             None
         };
 
-        let eyebrow = if this.editable { "PLAYLIST" } else { "COLLECTION" };
-        let info = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(6.0)
-            .child(text(eyebrow, bold(11.0, accent).tracking(0.10)))
-            .child(text_raw(title, bold(34.0, TEXT).tracking(-0.04).line_height(1.08).lines(2)))
-            .child_if(!meta_line.is_empty(), || {
-                text(meta_line, font(13.5, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)
-            })
-            .child(
-                row()
-                    .gap(10.0)
-                    .align_center()
-                    .margin(14.0, 0.0, 0.0, 0.0)
-                    .child(play_btn)
-                    .child(shuffle_btn)
-                    .child_opt(add_btn)
-                    .child_opt(burger_btn),
-            );
+        let eyebrow = if is_downloads_page { "OFFLINE" } else if this.editable { "PLAYLIST" } else { "COLLECTION" };
+        let actions_row = row()
+            .gap(if mobile { 8.0 } else { 10.0 })
+            .align_center()
+            .margin(if mobile { 10.0 } else { 14.0 }, 0.0, 0.0, 0.0)
+            .child(play_btn)
+            .child(shuffle_btn)
+            .child_opt(dl_btn)
+            .child_opt(add_btn)
+            .child_opt(burger_btn);
 
-        let banner = row()
-            .w_full()
-            .gap(BANNER_GAP)
-            .align_end()
-            .margin(0.0, 0.0, 24.0, 0.0)
-            .child(cover_art)
-            .child(info);
+        let banner = if mobile {
+            col()
+                .w_full()
+                .align_center()
+                .gap(10.0)
+                .margin(0.0, 0.0, 16.0, 0.0)
+                .child(cover_art)
+                .child(
+                    col()
+                        .w_full()
+                        .align_center()
+                        .gap(3.0)
+                        .child(text(eyebrow, bold(10.0, if is_downloads_page { emerald } else { accent }).tracking(0.10)))
+                        .child(text_raw(title, bold(22.0, TEXT).tracking(-0.035).line_height(1.12).align(crate::gfx::Align::Center).lines(2)))
+                        .child_if(!meta_line.is_empty(), || {
+                            text(meta_line, font(12.0, TEXT_SECONDARY).align(crate::gfx::Align::Center).lines(1)).margin(2.0, 0.0, 0.0, 0.0)
+                        })
+                        .child(actions_row),
+                )
+        } else {
+            let info = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(text(eyebrow, bold(11.0, accent).tracking(0.10)))
+                .child(text_raw(title, bold(34.0, TEXT).tracking(-0.04).line_height(1.08).lines(2)))
+                .child_if(!meta_line.is_empty(), || {
+                    text(meta_line, font(13.5, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)
+                })
+                .child(actions_row);
+
+            row()
+                .w_full()
+                .gap(BANNER_GAP)
+                .align_end()
+                .margin(0.0, 0.0, 24.0, 0.0)
+                .child(cover_art)
+                .child(info)
+        };
 
         // Inline "+ Add songs" drawer
         let add_drawer = add_input.map(|field| {
@@ -559,9 +734,11 @@ impl CollectionPage {
             drawer
         });
 
-        let content_w = (area.w - CONTENT_X - RIGHT_GUTTER).max(320.0);
+        let left_pad = if mobile { 16.0 } else { CONTENT_X };
+        let right_pad = if mobile { 16.0 } else { RIGHT_GUTTER };
+        let content_w = (area.w - left_pad - right_pad).max(280.0);
         let artist_w = (content_w * ARTIST_SHARE).clamp(120.0, 280.0).round();
-        let top_pad = top.max(44.0) + 12.0;
+        let top_pad = if mobile { top.max(38.0) + 6.0 } else { top.max(44.0) + 12.0 };
         let list_id = id("collection-rows");
 
         // Inline Back button living naturally inside the playlist page right above the cover art
@@ -592,12 +769,12 @@ impl CollectionPage {
             .scrollbar_clear(top.max(54.0), 24.0)
             .w_full()
             .h_full()
-            .pad(top_pad, RIGHT_GUTTER, 136.0, CONTENT_X)
+            .pad(top_pad, right_pad, if mobile { 32.0 } else { 136.0 }, left_pad)
             .child(back_inline)
             .child(banner)
             .child_opt(add_drawer)
-            .child(header(artist_w, this.editable))
-            .child(div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.08)).margin(0.0, 0.0, 6.0, 0.0));
+            .child_if(!mobile, || header(artist_w, this.editable))
+            .child_if(!mobile, || div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.08)).margin(0.0, 0.0, 6.0, 0.0));
 
         match &this.loaded {
             None => {
@@ -634,13 +811,20 @@ impl CollectionPage {
                 let stride = STRIDE;
                 let scroll_y = ui.scroll_offset(list_id);
                 let drawer_extra = if this.add_open { 140.0 + candidates.len() as f32 * 48.0 } else { 0.0 };
-                let head_h = top_pad + 52.0 + COVER_SIZE + 24.0 + drawer_extra + 30.0 + 7.0;
+                let head_h = top_pad + 52.0 + cover_sz + 24.0 + drawer_extra + if mobile { 84.0 } else { 37.0 };
                 let start = (((scroll_y - head_h) / stride).floor() as isize - 3).clamp(0, count as isize) as usize;
                 let end = (((scroll_y - head_h + area.h) / stride).ceil() as isize + 3).clamp(start as isize, count as isize) as usize;
 
                 if count == 0 {
+                    let empty_msg = if is_downloads_page {
+                        "No downloaded songs yet. Tap Download on any song or playlist to play it offline."
+                    } else if this.editable {
+                        "No tracks in this playlist yet. Tap + above to start adding songs."
+                    } else {
+                        "No tracks in this collection yet."
+                    };
                     scroller = scroller.child(
-                        text("No tracks in this playlist yet. Click \"Add songs\" above to start building it.", font(14.0, TEXT_TERTIARY))
+                        text(empty_msg, font(14.0, TEXT_TERTIARY))
                             .margin(18.0, 0.0, 0.0, 4.0),
                     );
                 }
@@ -702,38 +886,78 @@ impl CollectionPage {
                         Color::WHITE.with_alpha(0.06 * lit)
                     };
 
-                    let mut line = row()
-                        .id(me)
-                        .gap(NAME_GAP)
-                        .p(ROW_PAD)
-                        .margin(0.0, 0.0, 2.0, 0.0)
-                        .radius(10.0)
+                    let is_saved = downloaded_ids.contains(&song.id);
+                    let artist_line = row()
+                        .gap(5.0)
                         .align_center()
-                        .bg(row_bg)
-                        .child(idx_cell)
-                        .child(art)
-                        .child(row().grow(1.0).min_w(0.0).child(name))
-                        .child(cell(song.artist_names(), artist_w))
-                        .child(cell(song.duration.map(clock).unwrap_or_default(), TIME_W))
-                        .child(more_button);
+                        .min_w(0.0)
+                        .child_if(is_saved, || icon("download", 11.5, emerald).no_shrink())
+                        .child(text(song.artist_names(), font(12.0, TEXT_SECONDARY).lines(1)).min_w(0.0));
+
+                    let mut line = if mobile {
+                        row()
+                            .id(me)
+                            .gap(11.0)
+                            .pad(7.0, 2.0, 7.0, 4.0)
+                            .margin(0.0, 0.0, 2.0, 0.0)
+                            .radius(12.0)
+                            .align_center()
+                            .bg(row_bg)
+                            .child(art)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(name)
+                                    .child(artist_line),
+                            )
+                            .child(more_button)
+                    } else {
+                        let title_row = row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(7.0)
+                            .align_center()
+                            .child(name)
+                            .child_if(is_saved, || icon("download", 12.0, emerald).no_shrink());
+                        row()
+                            .id(me)
+                            .gap(NAME_GAP)
+                            .p(ROW_PAD)
+                            .margin(0.0, 0.0, 2.0, 0.0)
+                            .radius(10.0)
+                            .align_center()
+                            .bg(row_bg)
+                            .child(idx_cell)
+                            .child(art)
+                            .child(title_row)
+                            .child(cell(song.artist_names(), artist_w))
+                            .child(cell(song.duration.map(clock).unwrap_or_default(), TIME_W))
+                            .child(more_button)
+                    };
 
                     if this.editable {
                         let grip = id_at("collection-grip", i);
+                        if ui.clicked(grip) && drag.dropped.is_none() {
+                            action = Action::GripHint;
+                        }
                         let grip_lit = hover(ui, grip);
+                        let held_here = drag.lifts(i);
                         line = line.child(
                             row()
                                 .id(grip)
-                                .w(GRIP_W)
-                                .h(28.0)
+                                .w(if mobile { 34.0 } else { GRIP_W })
+                                .h(if mobile { 38.0 } else { 28.0 })
                                 .no_shrink()
                                 .radius(8.0)
                                 .center()
-                                .bg(Color::WHITE.with_alpha(0.10 * grip_lit))
-                                .child(icon("list", 14.0, Color::WHITE.with_alpha(0.42 + 0.45 * lit.max(grip_lit)))),
+                                .bg(Color::WHITE.with_alpha(if held_here { 0.16 } else { 0.10 * grip_lit }))
+                                .child(icon("list", 15.0, if held_here { accent } else { Color::WHITE.with_alpha(0.46 + 0.44 * lit.max(grip_lit)) })),
                         );
                         let shift = ui.reorder_shift(drag, i, id(&song.id), STRIDE);
-                        if drag.lifts(i) {
-                            line = line.bg(SURFACE_ELEVATED).shadow(10.0, 24.0, Color::BLACK.with_alpha(0.45)).scale(1.01);
+                        if held_here {
+                            line = line.bg(SURFACE_ELEVATED).shadow(10.0, 24.0, Color::BLACK.with_alpha(0.45)).scale(1.015);
                         }
                         line = line.offset(0.0, shift);
                     }
@@ -759,11 +983,11 @@ impl CollectionPage {
             let using_backdrop = !using_picked;
 
             const MENU_W: f32 = 252.0;
-            const MENU_EST_H: f32 = 324.0;
+            const MENU_EST_H: f32 = 390.0;
             let anchor = ui.rect(id("collection-burger"));
             let (left, top) = match anchor {
                 Some(r) => {
-                    let x = r.x.clamp(16.0, (area.w - MENU_W - 16.0).max(16.0));
+                    let x = (r.right() - MENU_W).clamp(16.0, (area.w - MENU_W - 16.0).max(16.0));
                     let below = r.bottom() + 8.0;
                     let y = if below + MENU_EST_H <= area.h - 18.0 {
                         below
@@ -815,6 +1039,10 @@ impl CollectionPage {
                 .radius(12.0)
                 .bg(Color::WHITE.with_alpha(0.065))
                 .clip()
+                .child_if(eligible_count > 0, || menu_row(ui, id("col-menu-dl"), if all_downloaded { "check" } else { "download" }, if all_downloaded { "All tracks downloaded" } else { "Download all tracks" }, all_downloaded))
+                .child_if(eligible_count > 0, || div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
+                .child_if(downloaded_count > 0, || menu_row(ui, id("col-menu-rm-dl"), "close", "Remove downloads", false))
+                .child_if(downloaded_count > 0, || div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-edit"), "edit", "Edit details", false))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-queue"), "queue", "Add to queue", false))

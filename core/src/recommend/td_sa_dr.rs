@@ -174,12 +174,6 @@ impl LocalEventStore {
         Ok(())
     }
 
-    /// Computes Top-N recommendations from SQLite using TD-SA-DR:
-    /// 1. Exponential temporal decay over recent plays
-    /// 2. Explicit like boost
-    /// 3. Track-level and artist-level early-skip suppression
-    /// 4. Artist co-occurrence / affinity similarity
-    /// 5. Greedy artist-cap diversity reranking with short explanations
     pub fn recommend(&self, cfg: &TdSaDrConfig, limit: usize) -> Result<RecommendationBatch, String> {
         let start = Instant::now();
         let conn = self.conn.lock().map_err(|_| "SQLite lock poisoned".to_string())?;

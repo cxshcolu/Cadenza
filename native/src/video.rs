@@ -1266,11 +1266,12 @@ pub(crate) fn sample_edge_colors(rgba: &[u8], width: u32, height: u32) -> VideoE
     }
 }
 
-// extrapolated playhead anchor so the video thread advances smoothly even between UI redraws
+// extrapolated playhead anchor so the video thread advances smoothly even between UI redraws (respecting playback speed)
 struct ClockAnchor {
     secs: f64,
     at: Instant,
     paused: bool,
+    speed: f64,
 }
 
 impl ClockAnchor {
@@ -1278,7 +1279,7 @@ impl ClockAnchor {
         if self.paused {
             self.secs
         } else {
-            self.secs + self.at.elapsed().as_secs_f64()
+            self.secs + self.at.elapsed().as_secs_f64() * self.speed
         }
     }
 }
@@ -1322,9 +1323,9 @@ enum YtDecoder {
 }
 
 impl YtDecoder {
-    fn new(avcc: &[u8], avcc_cfg: &rust_h264::nal::AvccConfig<'_>, width: u32, height: u32) -> Self {
+    fn new(avcc: &[u8], avcc_cfg: &rust_h264::nal::AvccConfig<'_>, _width: u32, _height: u32) -> Self {
         #[cfg(target_os = "windows")]
-        if let Some(hw) = crate::video_mf::MfH264Decoder::new(avcc, width, height) {
+        if let Some(hw) = crate::video_mf::MfH264Decoder::new(avcc, _width, _height) {
             return Self::Hardware(hw);
         }
         let _ = avcc;
@@ -1465,7 +1466,7 @@ impl YoutubeVideoPlayer {
         let failed = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(true));
         let hibernate_now = Arc::new(AtomicBool::new(false));
-        let clock = Arc::new(Mutex::new(ClockAnchor { secs: initial_secs.max(0.0), at: Instant::now(), paused: false }));
+        let clock = Arc::new(Mutex::new(ClockAnchor { secs: initial_secs.max(0.0), at: Instant::now(), paused: false, speed: 1.0 }));
         let latest = Arc::new(Mutex::new(YuvFrameSlot::default()));
         let latest_edges: Arc<Mutex<Option<VideoEdgeColors>>> = Arc::new(Mutex::new(None));
         let (stop_bg, fail_bg, vis_bg, hib_bg, clk_bg, frames, edges) = (
@@ -1518,14 +1519,16 @@ impl YoutubeVideoPlayer {
         self.visible.store(on, Ordering::Relaxed);
     }
 
-    pub fn sync_clock(&self, seconds: f64, paused: bool) {
+    pub fn sync_clock(&self, seconds: f64, paused: bool, speed: f64) {
         if let Ok(mut c) = self.clock.lock() {
             let target = seconds.max(0.0);
-            // only re-anchor when pause state changes or drift exceeds 60ms so the video thread runs on a rock-solid monotonic clock
-            if c.paused != paused || (c.now_secs() - target).abs() > 0.06 {
+            let spd = speed.clamp(0.5, 2.0);
+            // re-anchor whenever pause/speed changes or drift exceeds 25ms (< 1 frame) for tight lip-sync
+            if c.paused != paused || (c.speed - spd).abs() > 0.005 || (c.now_secs() - target).abs() > 0.025 {
                 c.secs = target;
                 c.at = Instant::now();
                 c.paused = paused;
+                c.speed = spd;
             }
         }
     }
@@ -1611,9 +1614,27 @@ fn run_yt_video(
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() else { return };
     let Some(http) = yt_http_client() else { return };
 
-    let Some(init_bytes) = rt.block_on(fetch_yt_range(http, &stream, init_r.0, init_r.1)) else { return };
+    // Fetch init + sidx index in ONE HTTP round-trip when adjacent (typical DASH MP4), or in parallel otherwise
+    let (init_bytes, idx_bytes) = if idx_r.0 >= init_r.0 && idx_r.1 >= idx_r.0 && idx_r.1 - init_r.0 <= 128 * 1024 {
+        let Some(combined) = rt.block_on(fetch_yt_range(http, &stream, init_r.0, idx_r.1)) else { return };
+        let i_len = (init_r.1 - init_r.0 + 1) as usize;
+        let x_off = (idx_r.0 - init_r.0) as usize;
+        let x_end = (idx_r.1 - init_r.0 + 1) as usize;
+        if i_len > combined.len() || x_end > combined.len() || x_off >= x_end {
+            return;
+        }
+        (combined[..i_len].to_vec(), combined[x_off..x_end].to_vec())
+    } else {
+        let (a, b) = rt.block_on(async {
+            tokio::join!(
+                fetch_yt_range(http, &stream, init_r.0, init_r.1),
+                fetch_yt_range(http, &stream, idx_r.0, idx_r.1),
+            )
+        });
+        let (Some(a), Some(b)) = (a, b) else { return };
+        (a, b)
+    };
     let Some(init) = parse_moov_init(&init_bytes) else { return };
-    let Some(idx_bytes) = rt.block_on(fetch_yt_range(http, &stream, idx_r.0, idx_r.1)) else { return };
     let Some(segments) = parse_sidx(&idx_bytes, idx_r.1) else { return };
     let Ok(avcc_cfg) = parse_avcc_config(&init.avcc) else { return };
     let length_size = avcc_cfg.length_size;
@@ -1739,14 +1760,16 @@ fn run_yt_video(
             }
             while let Some(frame) = pending.pop_front() {
                 let (live_secs, _) = live_clock();
-                if published_any && (live_secs - pts).abs() > 4.5 {
+                if published_any && (live_secs - pts).abs() > 1.8 {
                     seeked_away = true;
                     break;
                 }
                 let behind = live_secs - pts;
-                let should_show = !published_any || behind < 0.25 || consecutive_skips >= 2;
+                // Silently fast-forward stale frames (e.g. after seeking mid-segment) so video snaps straight to exact lip-sync
+                let should_show = behind < 0.08 || (!published_any && behind < 0.12) || consecutive_skips >= 90;
                 if should_show {
                     consecutive_skips = 0;
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if last_edge_sample.is_none_or(|t| t.elapsed() >= EDGE_SAMPLE_INTERVAL) {
                         last_edge_sample = Some(Instant::now());
                         let sampled = sample_yuv_edges(&frame);
@@ -1754,25 +1777,27 @@ fn run_yt_video(
                             *slot = Some(sampled);
                         }
                     }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = (&mut last_edge_sample, edges);
                 } else {
                     consecutive_skips += 1;
                 }
-                while !stop.load(Ordering::Relaxed) && visible.load(Ordering::Relaxed) {
-                    let (cur, is_paused) = live_clock();
-                    if published_any && (cur - pts).abs() > 4.5 {
-                        seeked_away = true;
-                        break;
-                    }
-                    if !published_any || (!is_paused && cur >= pts - 0.004) {
-                        break;
-                    }
-                    let wait = if is_paused { 30 } else { ((pts - cur) * 1000.0).clamp(1.0, 12.0) as u64 };
-                    std::thread::sleep(Duration::from_millis(wait));
-                }
-                if seeked_away {
-                    break;
-                }
                 if should_show {
+                    while !stop.load(Ordering::Relaxed) && visible.load(Ordering::Relaxed) {
+                        let (cur, is_paused) = live_clock();
+                        if published_any && (cur - pts).abs() > 1.8 {
+                            seeked_away = true;
+                            break;
+                        }
+                        if !published_any || (!is_paused && cur >= pts - 0.004) {
+                            break;
+                        }
+                        let wait = if is_paused { 24 } else { ((pts - cur) * 1000.0).clamp(1.0, 10.0) as u64 };
+                        std::thread::sleep(Duration::from_millis(wait));
+                    }
+                    if seeked_away {
+                        break;
+                    }
                     if let Ok(mut slot) = frames.lock() {
                         slot.publish(frame);
                     }

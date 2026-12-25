@@ -90,12 +90,14 @@ pub fn toggle_switch<'a>(ui: &mut Ui, me: Id, on: bool) -> El<'a> {
     wrap
 }
 
-// a horizontal slider that gives back its element, plus the new value while it's dragged or clicked
+// a horizontal slider that gives back its element, plus the new value while it's dragged, touched, or clicked
 pub fn slider<'a>(ui: &mut Ui, me: Id, value: f32, min: f32, max: f32, step: f32) -> (El<'a>, Option<f32>) {
     let mut updated = None;
     let span = (max - min).max(1e-6);
     const PAD: f32 = 9.0;
-    if ui.dragging(me) || ui.clicked(me) {
+    let touch_hit = ui.input.touching
+        && ui.rect(me).is_some_and(|r| ui.input.pointer.is_some_and(|(px, py)| r.outset(10.0).contains(px, py)));
+    if ui.dragging(me) || ui.clicked(me) || touch_hit {
         if let (Some(r), Some((px, _))) = (ui.rect(me), ui.input.pointer) {
             let frac = ((px - (r.x + PAD)) / (r.w - PAD * 2.0).max(1.0)).clamp(0.0, 1.0);
             let mut v = min + frac * span;
@@ -111,7 +113,7 @@ pub fn slider<'a>(ui: &mut Ui, me: Id, value: f32, min: f32, max: f32, step: f32
     let shown = updated.unwrap_or(value);
     let frac = ((shown - min) / span).clamp(0.0, 1.0);
     let h = hover(ui, me);
-    let active = if ui.dragging(me) { 1.0 } else { h };
+    let active = if ui.dragging(me) || touch_hit { 1.0 } else { h };
     let acc = crate::theme::accent();
     let thumb_r = 8.0 + 1.0 * active;
 
@@ -197,11 +199,29 @@ impl<'a> Default for TextFieldOpts<'a> {
 // a one line pill shaped text field
 pub fn text_field<'a>(ui: &mut Ui, me: Id, value: &mut String, opts: TextFieldOpts<'_>) -> (El<'a>, bool, bool) {
     let clear_id = sub(me, 77);
+    let paste_id = sub(me, 78);
     let mut cleared = false;
+    let mut pasted = false;
     if opts.clearable && ui.clicked(clear_id) {
         value.clear();
         ui.focus(me);
         cleared = true;
+    }
+    if crate::system::MOBILE && ui.clicked(paste_id) {
+        if let Some(clip) = crate::system::paste_text() {
+            let clean: String = clip
+                .chars()
+                .filter(|c| !c.is_control() && (!opts.digits_only || c.is_ascii_digit()))
+                .collect();
+            if !clean.is_empty() {
+                let rem = opts.max_len.saturating_sub(value.chars().count());
+                if rem > 0 {
+                    value.extend(clean.chars().take(rem));
+                    pasted = true;
+                }
+            }
+        }
+        ui.focus(me);
     }
     let (edited, submitted) = ui.edit_text(me, value, opts.max_len, opts.digits_only);
     let focused = ui.is_focused(me);
@@ -262,8 +282,22 @@ pub fn text_field<'a>(ui: &mut Ui, me: Id, value: &mut String, opts: TextFieldOp
         field = field.child(icon(ic, opts.icon_size, Color::WHITE.with_alpha(0.52 + 0.22 * focus_t)));
     }
     field = field.child(div().grow(1.0).min_w(0.0).child(content));
+    if crate::system::MOBILE && focused {
+        let ph = hover(ui, paste_id);
+        let paste_pill = row()
+            .id(paste_id)
+            .h((opts.height - 12.0).clamp(24.0, 28.0))
+            .px(9.0)
+            .radius(8.0)
+            .center()
+            .no_shrink()
+            .bg(Color::WHITE.with_alpha(0.12 + 0.08 * ph))
+            .stroke(1.0, Color::WHITE.with_alpha(0.14))
+            .child(text("Paste", crate::theme::bold(11.5, TEXT)));
+        field = field.child(paste_pill);
+    }
     if opts.clearable && !value.is_empty() {
         field = field.child(icon_button(ui, clear_id, "close", (11.0, 11.0), 22.0, 0.7));
     }
-    (field, edited || cleared, submitted)
+    (field, edited || cleared || pasted, submitted)
 }

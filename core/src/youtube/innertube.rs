@@ -24,6 +24,8 @@ pub struct InnerTube {
     stream_cache: RwLock<HashMap<String, StreamInfo>>,
     // remembers whichever playback client succeeded last so subsequent tracks hit it first
     last_working_client: RwLock<usize>,
+    // per-client 5-minute rate-limit / 403 / bot-check cooldown (client_name -> expires_at_unix)
+    client_cooldowns: RwLock<HashMap<&'static str, i64>>,
     // positive + negative cache for official music video lookups (song_id -> Option<mv_video_id>)
     mv_id_cache: RwLock<HashMap<String, Option<String>>>,
     // resolved MV video stream cache ((video_id, max_height) -> (stream, expires_at_unix))
@@ -57,6 +59,7 @@ impl InnerTube {
             visitor_mint_lock: tokio::sync::Mutex::new(()),
             stream_cache: RwLock::new(HashMap::new()),
             last_working_client: RwLock::new(0),
+            client_cooldowns: RwLock::new(HashMap::new()),
             mv_id_cache: RwLock::new(HashMap::new()),
             video_stream_cache: RwLock::new(HashMap::new()),
             proxy_port: RwLock::new(0),
@@ -92,6 +95,22 @@ impl InnerTube {
         self.reset_po_token().await;
         self.own_visitor_ids.write().await.clear();
         self.stream_cache.write().await.clear();
+        self.client_cooldowns.write().await.clear();
+    }
+
+    fn new_cpn() -> String {
+        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            ^ 0x5DEECE66D;
+        let mut out = String::with_capacity(16);
+        for _ in 0..16 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.push(CHARS[((seed >> 33) as usize) % CHARS.len()] as char);
+        }
+        out
     }
 
     pub async fn set_proxy_port(&self, port: u16) {
@@ -1229,11 +1248,28 @@ impl InnerTube {
         let order: Vec<usize> = (0..pool.len()).map(|off| (start_idx + off) % pool.len()).collect();
         let port = self.get_proxy_port().await;
 
+        let cooldowns = self.client_cooldowns.read().await.clone();
+        let any_healthy = order
+            .iter()
+            .any(|&idx| cooldowns.get(pool[idx].name).copied().unwrap_or(0) <= now_unix);
+
         for idx in order {
             let client = &pool[idx];
+            if any_healthy && cooldowns.get(client.name).copied().unwrap_or(0) > now_unix {
+                continue;
+            }
             let response = match self.player_with_retry(client, video_id).await {
                 Ok(r) => r,
                 Err(reason) => {
+                    let lower = reason.to_lowercase();
+                    if lower.contains("429")
+                        || lower.contains("403")
+                        || lower.contains("login_required")
+                        || lower.contains("not a bot")
+                        || lower.contains("too many")
+                    {
+                        self.client_cooldowns.write().await.insert(client.name, now_unix + 300);
+                    }
                     reasons.push(format!("{}: {}", client.name, reason));
                     continue;
                 }
@@ -1331,6 +1367,7 @@ impl InnerTube {
                 client,
                 json!({
                     "videoId": video_id,
+                    "cpn": Self::new_cpn(),
                     "contentCheckOk": true,
                     "racyCheckOk": true,
                 }),

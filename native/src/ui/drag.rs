@@ -15,6 +15,7 @@ struct Held {
     start_y: f32,
     start_scroll: f32,
     moved: bool,
+    via_touch: bool,
 }
 
 // one list's drag this frame
@@ -27,33 +28,50 @@ pub struct Reorder {
 }
 
 impl Ui {
-    // reads the drag for one list, where row i is pulled by its grip and every row sits pitch below the last
+    // reads the drag for one list (mouse OR touch), where row i is pulled by its grip and every row sits pitch below the last
     pub fn reorder(&mut self, list: Id, count: usize, pitch: f32, grip: impl Fn(usize) -> Id) -> Reorder {
         let memory = sub(list, 0xd7a9);
-        let mut held = *self.memory::<Option<Held>>(memory);
+        let (mut held, was_touching) = *self.memory::<(Option<Held>, bool)>(memory);
         let pointer_y = self.input.pointer.map(|p| p.1);
-        if held.is_none() && self.input.pressed {
+        let touch_started = self.input.touching && !was_touching;
+        let mouse_started = self.input.pressed;
+        if held.is_none() && (mouse_started || touch_started) {
             if let (Some(i), Some(y)) = ((0..count).find(|&i| self.hot == Some(grip(i))), pointer_y) {
-                held = Some(Held { from: i, start_y: y, start_scroll: self.scroll_offset(list), moved: false });
+                held = Some(Held {
+                    from: i,
+                    start_y: y,
+                    start_scroll: self.scroll_offset(list),
+                    moved: false,
+                    via_touch: !mouse_started,
+                });
             }
         }
         let mut out = Reorder::default();
         if let Some(h) = held.as_mut() {
-            // scrolling the list while dragging carries the row along with the content
+            let active = if h.via_touch { self.input.touching } else { self.input.down };
             let dy = pointer_y.unwrap_or(h.start_y) - h.start_y + self.scroll_offset(list) - h.start_scroll;
             h.moved |= dy.abs() > DRAG_SLOP;
             let to = (h.from as f32 + dy / pitch).round().clamp(0.0, count.saturating_sub(1) as f32) as usize;
-            if self.input.down && h.from < count {
-                out.dragging = h.moved.then_some((h.from, to, dy));
+            if active && h.from < count {
+                // lock scroll while dragging a grip by touch so the playlist stays still under your finger
+                if h.via_touch {
+                    self.input.scroll_direct = 0.0;
+                    self.input.scroll_x_direct = 0.0;
+                }
+                self.reordering = true;
+                out.dragging = Some((h.from, to, dy));
                 self.moving = true;
             } else {
                 if h.moved && to != h.from && h.from < count {
                     out.dropped = Some((h.from, to, dy));
                 }
+                if h.via_touch {
+                    self.reordering = true;
+                }
                 held = None;
             }
         }
-        *self.memory::<Option<Held>>(memory) = held;
+        *self.memory::<(Option<Held>, bool)>(memory) = (held, self.input.touching);
         out
     }
 

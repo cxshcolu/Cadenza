@@ -385,6 +385,9 @@ pub fn score_candidate(
                 }
             }
             // official studio tracks with album and duration metadata are stronger matches
+            if s.explicit {
+                score += 18;
+            }
             if s.album.is_some() {
                 score += 8;
             }

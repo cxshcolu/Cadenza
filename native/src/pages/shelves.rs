@@ -165,8 +165,11 @@ fn shelf_row<'a>(index: usize, frame: &Frame) -> El<'a> {
     row().align_start().scroll_x(id_at("shelf", index)).pad(2.0, frame.gutter, 6.0, frame.content_x)
 }
 
-// compact left/right scroll buttons for horizontal shelves so desktop mouse users can browse smoothly without Shift+Wheel
+// compact left/right scroll buttons for horizontal shelves so desktop mouse users can browse smoothly without Shift+Wheel (hidden on touch/mobile)
 pub fn scroll_controls<'a>(ui: &mut Ui, scroll_id: crate::ui::Id, step: f32) -> Option<El<'a>> {
+    if crate::system::MOBILE {
+        return None;
+    }
     let max = ui.scroll_max(scroll_id);
     if max <= 2.0 {
         return None;

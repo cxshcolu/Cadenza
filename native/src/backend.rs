@@ -20,15 +20,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// id for the local liked songs collection when opened from home or the library tab
+// id for the local liked songs and offline downloads collections when opened from home or the library tab
 #[allow(dead_code)]
 pub const LOCAL_LIKED_ID: &str = "local:liked";
+pub const LOCAL_DOWNLOADS_ID: &str = "local:downloads";
 
 // picked covers are cropped to a 720px square like the phone's export size
 const PICKED_COVER_SIZE: u32 = 720;
 const PICKED_COVER_QUALITY: u8 = 92;
 
-// songs download a megabyte at a time because youtube slows down long open ended reads
+// fast-start first range (256 KB) gets the container header + first ~12s of audio into the decoder faster, then ramps to 1 MB chunks
+const FIRST_DOWNLOAD_CHUNK: u64 = 256 << 10;
 const DOWNLOAD_CHUNK: u64 = 1 << 20;
 const DOWNLOAD_TRIES: usize = 3;
 // how many times a song's link is swapped for a fresh one before giving up on it
@@ -148,6 +150,7 @@ pub enum Reply {
     GuestId(String),
     RegisteredId(String),
     AccountBindConflict { rejected_provider: String, primary_id: Option<String> },
+    DownloadedIds(std::collections::HashSet<String>),
 }
 
 // what came back from the profile list, either the list after a change, a passcode check, or a problem
@@ -284,6 +287,11 @@ enum Request {
     Outputs,
     // a song living on a paired phone, copied into this computer's music folder
     SaveFromDevice(SongItem),
+    // permanent offline download (both Desktop & Mobile)
+    DownloadSong { song: SongItem, high_quality: bool },
+    DownloadPlaylist { songs: Vec<SongItem>, name: String, high_quality: bool },
+    RemovePlaylistDownloads { songs: Vec<SongItem>, name: String },
+    DownloadedIds,
     ToggleLike(SongItem),
     Playlist(PlaylistEdit),
     RecordPlay { song: SongItem, at: i64 },
@@ -581,6 +589,46 @@ tokio::spawn(async move {
                         });
                     }
 
+                    // Realtime bidirectional cloud playlist & liked-songs sync (every 12s for signed-in CD-* accounts)
+                    {
+                        let lib_rt = library.clone();
+                        let http_rt = innertube.http.clone();
+                        let lib_out_rt = lib_outgoing.clone();
+                        let wk_rt = wake.clone();
+                        tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(Duration::from_secs(12));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            loop {
+                                ticker.tick().await;
+                                let s = lib_rt.get_settings().await;
+                                let uid = crate::shell::settings_prefs::registered_id(&s);
+                                if uid.is_empty() {
+                                    continue;
+                                }
+                                let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) else {
+                                    continue;
+                                };
+                                let (pl_res, lk_res, hist_res) = tokio::join!(
+                                    cadenza_core::supabase::fetch_cloud_playlists(&http_rt, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_cloud_liked(&http_rt, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_cloud_history(&http_rt, &cfg, &uid),
+                                );
+                                let mut snap_opt = None;
+                                if let (Ok(cloud_pl), Ok(cloud_lk)) = (pl_res, lk_res) {
+                                    snap_opt = Some(lib_rt.merge_cloud_account(cloud_pl, cloud_lk).await);
+                                }
+                                if let Ok(cloud_hist) = hist_res {
+                                    snap_opt = Some(lib_rt.merge_cloud_history(cloud_hist).await);
+                                }
+                                if let Some(snap) = snap_opt {
+                                    if lib_out_rt.send(LibraryReply::Snapshot(snap)).is_ok() {
+                                        wk_rt();
+                                    }
+                                }
+                            }
+                        });
+                    }
+
                     while let Some(request) = incoming.recv().await {
                         let mods = mods.clone();
                         let scrobble_queue = scrobble_queue.clone();
@@ -759,17 +807,22 @@ tokio::spawn(async move {
                                 Request::Lyrics(song, pick) => {
                                     let song_id = song.id.clone();
                                     let query = LyricsQuery::from_song(&song, None, None);
+                                    let mut from_disk_cache = false;
                                     let (mut best, picked) = match pick {
                                         LyricsPick::Provider(p) => {
                                             let found = lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics);
                                             if let Some(l) = found.clone() {
-                                                lyrics.choose(l, &song_id).await;
+                                                lyrics.choose(l.clone(), &song_id).await;
+                                                let sid = song_id.clone();
+                                                tokio::task::spawn_blocking(move || crate::lyrics_cache::put(&sid, &l));
                                             }
                                             (found, Some(p))
                                         }
                                         LyricsPick::Auto | LyricsPick::Usual => {
                                             if matches!(pick, LyricsPick::Auto) {
                                                 lyrics.forget(&song_id).await;
+                                                let sid = song_id.clone();
+                                                let _ = tokio::task::spawn_blocking(move || crate::lyrics_cache::invalidate(&sid)).await;
                                             }
                                             // a sidecar .lrc beside a local audio file wins, followed by embedded USLT/LYRICS tags
                                             let mut from_local = None;
@@ -792,8 +845,16 @@ tokio::spawn(async move {
                                                     }
                                                 }
                                             }
-                                            // lyrics modules come before the built-in sources while they're on
+                                            // persistent on-device lyrics cache avoids re-fetching across replays and restarts
                                             let mut from_module = from_local;
+                                            if from_module.is_none() && matches!(pick, LyricsPick::Usual) {
+                                                let sid = song_id.clone();
+                                                if let Some(cached) = tokio::task::spawn_blocking(move || crate::lyrics_cache::get(&sid)).await.ok().flatten() {
+                                                    from_disk_cache = true;
+                                                    from_module = Some(cached);
+                                                }
+                                            }
+                                            // lyrics modules come before the built-in sources while they're on
                                             if from_module.is_none() {
                                                 for module in mods.read().await.iter().filter(|m| m.enabled && m.has_lyrics()) {
                                                     if let Some(found) = modules::lyrics(&innertube.http, module, &track_of(&song)).await {
@@ -802,15 +863,23 @@ tokio::spawn(async move {
                                                     }
                                                 }
                                             }
-                                            match from_module {
-                                                Some(found) => (Some(found), None),
+                                            let found = match from_module {
+                                                Some(found) => Some(found),
                                                 None => {
                                                     let settings = library.get_settings().await;
                                                     let providers = settings.ordered_enabled_providers();
                                                     let order_first = settings.prefs.pointer("/nowPlaying/lyricsOrderOverride").and_then(Value::as_bool).unwrap_or(false);
-                                                    (lyrics.lyrics(query, &providers, order_first).await.best, None)
+                                                    lyrics.lyrics(query, &providers, order_first).await.best
+                                                }
+                                            };
+                                            if !from_disk_cache && song.source.as_deref() != Some("local") {
+                                                if let Some(ref l) = found {
+                                                    let sid = song_id.clone();
+                                                    let l_clone = l.clone();
+                                                    tokio::task::spawn_blocking(move || crate::lyrics_cache::put(&sid, &l_clone));
                                                 }
                                             }
+                                            (found, None)
                                         }
                                     };
                                     if let Some(ref mut found) = best {
@@ -825,12 +894,29 @@ tokio::spawn(async move {
                                                 let translated = if let Some(cached) = translate_cache.get(&song_id, &target, &cfg.provider) {
                                                     Some(cached)
                                                 } else {
-                                                    match cadenza_core::lyrics::translate::translate_lines(&innertube.http, &cfg, &texts).await {
-                                                        Ok(out) => {
-                                                            translate_cache.insert(song_id.clone(), target, cfg.provider.clone(), out.clone());
-                                                            Some(out)
+                                                    let sid = song_id.clone();
+                                                    let tgt = target.clone();
+                                                    let prov = cfg.provider.clone();
+                                                    let disk_tr = tokio::task::spawn_blocking(move || crate::lyrics_cache::get_translation(&sid, &tgt, &prov))
+                                                        .await
+                                                        .ok()
+                                                        .flatten();
+                                                    if let Some(cached) = disk_tr {
+                                                        translate_cache.insert(song_id.clone(), target.clone(), cfg.provider.clone(), cached.clone());
+                                                        Some(cached)
+                                                    } else {
+                                                        match cadenza_core::lyrics::translate::translate_lines(&innertube.http, &cfg, &texts).await {
+                                                            Ok(out) => {
+                                                                translate_cache.insert(song_id.clone(), target.clone(), cfg.provider.clone(), out.clone());
+                                                                let sid = song_id.clone();
+                                                                let tgt = target.clone();
+                                                                let prov = cfg.provider.clone();
+                                                                let out_clone = out.clone();
+                                                                tokio::task::spawn_blocking(move || crate::lyrics_cache::put_translation(&sid, &tgt, &prov, &out_clone));
+                                                                Some(out)
+                                                            }
+                                                            Err(_) => None,
                                                         }
-                                                        Err(_) => None,
                                                     }
                                                 };
                                                 if let Some(tr_lines) = translated {
@@ -880,7 +966,9 @@ tokio::spawn(async move {
                                     let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
                                     let mut result = linked_or_local(&link, &local, &song).await;
                                     if result.is_none() && song.source.is_none() && !fresh {
-                                        if let Some(cached) = crate::audio::disk_cache::get(&song_id) {
+                                        if let Some(dl) = crate::audio::disk_cache::get_download(&song_id) {
+                                            result = Some(Ok(dl));
+                                        } else if let Some(cached) = crate::audio::disk_cache::get(&song_id) {
                                             result = Some(Ok(cached));
                                         }
                                     }
@@ -966,6 +1054,166 @@ tokio::spawn(async move {
                                     let _ = outgoing.send(Reply::Settings(library.get_settings().await));
                                     let _ = link_outgoing.send(LinkReply::State(link.state().await));
                                     Some(Reply::Toast(note))
+                                }
+                                Request::DownloadedIds => {
+                                    let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids)
+                                        .await
+                                        .unwrap_or_default();
+                                    Some(Reply::DownloadedIds(ids))
+                                }
+                                Request::DownloadSong { song, high_quality } => {
+                                    let song_id = song.id.clone();
+                                    let title = song.title.clone();
+                                    if crate::audio::disk_cache::is_downloaded(&song_id) {
+                                        let sid = song_id.clone();
+                                        let _ = tokio::task::spawn_blocking(move || crate::audio::disk_cache::remove_download(&sid)).await;
+                                        let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids).await.unwrap_or_default();
+                                        let _ = outgoing.send(Reply::DownloadedIds(ids));
+                                        let stats = compute_storage(&library, &local).await;
+                                        let _ = outgoing.send(Reply::Storage(stats));
+                                        Some(Reply::Toast(format!("Removed \u{201c}{title}\u{201d} from downloads.")))
+                                    } else {
+                                        let sid = song_id.clone();
+                                        let song_meta = song.clone();
+                                        let promoted = tokio::task::spawn_blocking(move || crate::audio::disk_cache::promote_from_cache(&sid, Some(&song_meta)))
+                                            .await
+                                            .unwrap_or(false);
+                                        if promoted {
+                                            // also ensure lyrics are cached for offline playback
+                                            if crate::lyrics_cache::get(&song_id).is_none() {
+                                                let q = LyricsQuery::from_song(&song, None, None);
+                                                let s = library.get_settings().await;
+                                                let provs = s.ordered_enabled_providers();
+                                                if let Some(l) = lyrics.lyrics(q, &provs, false).await.best {
+                                                    let sid2 = song_id.clone();
+                                                    tokio::task::spawn_blocking(move || crate::lyrics_cache::put(&sid2, &l));
+                                                }
+                                            }
+                                            let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids).await.unwrap_or_default();
+                                            let _ = outgoing.send(Reply::DownloadedIds(ids));
+                                            let stats = compute_storage(&library, &local).await;
+                                            let _ = outgoing.send(Reply::Storage(stats));
+                                            Some(Reply::Toast(format!("Downloaded \u{201c}{title}\u{201d} for offline playback.")))
+                                        } else {
+                                            let it = innertube.clone();
+                                            let out_tx = outgoing.clone();
+                                            let wake_cb = wake.clone();
+                                            let lyr = lyrics.clone();
+                                            let lib = library.clone();
+                                            let loc = local.clone();
+                                            let dl_title = title.clone();
+                                            tokio::spawn(async move {
+                                                let res = download_song_offline(&it, &song, high_quality).await;
+                                                if res.is_ok() && crate::lyrics_cache::get(&song.id).is_none() {
+                                                    let q = LyricsQuery::from_song(&song, None, None);
+                                                    let s = lib.get_settings().await;
+                                                    let provs = s.ordered_enabled_providers();
+                                                    if let Some(l) = lyr.lyrics(q, &provs, false).await.best {
+                                                        let sid2 = song.id.clone();
+                                                        let _ = tokio::task::spawn_blocking(move || crate::lyrics_cache::put(&sid2, &l)).await;
+                                                    }
+                                                }
+                                                let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids).await.unwrap_or_default();
+                                                let _ = out_tx.send(Reply::DownloadedIds(ids));
+                                                let stats = compute_storage(&lib, &loc).await;
+                                                let _ = out_tx.send(Reply::Storage(stats));
+                                                let msg = match res {
+                                                    Ok(()) => format!("Downloaded \u{201c}{dl_title}\u{201d} for offline playback."),
+                                                    Err(e) => format!("Couldn't download \u{201c}{dl_title}\u{201d}: {e}"),
+                                                };
+                                                let _ = out_tx.send(Reply::Toast(msg));
+                                                wake_cb();
+                                            });
+                                            Some(Reply::Toast(format!("Downloading \u{201c}{title}\u{201d}…")))
+                                        }
+                                    }
+                                }
+                                Request::DownloadPlaylist { songs, name, high_quality } => {
+                                    let eligible: Vec<SongItem> = songs
+                                        .into_iter()
+                                        .filter(|s| s.source.is_none() && !crate::audio::disk_cache::is_downloaded(&s.id))
+                                        .collect();
+                                    if eligible.is_empty() {
+                                        Some(Reply::Toast("All tracks are already downloaded.".into()))
+                                    } else {
+                                        let total = eligible.len();
+                                        let it = innertube.clone();
+                                        let out_tx = outgoing.clone();
+                                        let wake_cb = wake.clone();
+                                        let lyr = lyrics.clone();
+                                        let lib = library.clone();
+                                        let loc = local.clone();
+                                        let pl_name = name.clone();
+                                        tokio::spawn(async move {
+                                            let mut ok_count = 0usize;
+                                            for song in eligible {
+                                                let sid = song.id.clone();
+                                                let s_meta = song.clone();
+                                                let promoted = tokio::task::spawn_blocking(move || crate::audio::disk_cache::promote_from_cache(&sid, Some(&s_meta)))
+                                                    .await
+                                                    .unwrap_or(false);
+                                                let ok = if promoted {
+                                                    true
+                                                } else {
+                                                    download_song_offline(&it, &song, high_quality).await.is_ok()
+                                                };
+                                                if ok {
+                                                    ok_count += 1;
+                                                    if crate::lyrics_cache::get(&song.id).is_none() {
+                                                        let q = LyricsQuery::from_song(&song, None, None);
+                                                        let s = lib.get_settings().await;
+                                                        let provs = s.ordered_enabled_providers();
+                                                        if let Some(l) = lyr.lyrics(q, &provs, false).await.best {
+                                                            let sid2 = song.id.clone();
+                                                            let _ = tokio::task::spawn_blocking(move || crate::lyrics_cache::put(&sid2, &l)).await;
+                                                        }
+                                                    }
+                                                    let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids).await.unwrap_or_default();
+                                                    let _ = out_tx.send(Reply::DownloadedIds(ids));
+                                                    wake_cb();
+                                                }
+                                            }
+                                            let stats = compute_storage(&lib, &loc).await;
+                                            let _ = out_tx.send(Reply::Storage(stats));
+                                            let msg = if ok_count == total {
+                                                format!("Downloaded {ok_count} tracks from \u{201c}{pl_name}\u{201d}.")
+                                            } else if ok_count > 0 {
+                                                format!("Downloaded {ok_count}/{total} tracks from \u{201c}{pl_name}\u{201d}.")
+                                            } else {
+                                                format!("Couldn't download tracks from \u{201c}{pl_name}\u{201d}.")
+                                            };
+                                            let _ = out_tx.send(Reply::Toast(msg));
+                                            wake_cb();
+                                        });
+                                        Some(Reply::Toast(if total == 1 {
+                                            format!("Downloading 1 track from \u{201c}{name}\u{201d}…")
+                                        } else {
+                                            format!("Downloading {total} tracks from \u{201c}{name}\u{201d}…")
+                                        }))
+                                    }
+                                }
+                                Request::RemovePlaylistDownloads { songs, name } => {
+                                    let ids_to_rm: Vec<String> = songs.into_iter().filter(|s| s.source.is_none()).map(|s| s.id).collect();
+                                    let removed = tokio::task::spawn_blocking(move || {
+                                        let mut n = 0usize;
+                                        for id in ids_to_rm {
+                                            if crate::audio::disk_cache::remove_download(&id) {
+                                                n += 1;
+                                            }
+                                        }
+                                        n
+                                    })
+                                    .await
+                                    .unwrap_or(0);
+                                    let ids = tokio::task::spawn_blocking(crate::audio::disk_cache::downloaded_ids).await.unwrap_or_default();
+                                    let _ = outgoing.send(Reply::DownloadedIds(ids));
+                                    let stats = compute_storage(&library, &local).await;
+                                    let _ = outgoing.send(Reply::Storage(stats));
+                                    Some(Reply::Toast(if removed > 0 {
+                                        format!("Removed {removed} downloads from \u{201c}{name}\u{201d}.")
+                                    } else {
+                                        "No downloaded tracks to remove.".into()
+                                    }))
                                 }
                                 Request::Outputs => tokio::task::spawn_blocking(crate::audio::output_devices).await.ok().map(Reply::Outputs),
                                 Request::PickPicture => {
@@ -1089,7 +1337,17 @@ tokio::spawn(async move {
                                     None
                                 }
                                 Request::RecordPlay { song, at } => {
-                                    library.record_play(song, at).await;
+                                    library.record_play(song.clone(), at).await;
+                                    let settings = library.get_settings().await;
+                                    let uid = crate::shell::settings_prefs::registered_id(&settings);
+                                    if !uid.is_empty() {
+                                        if let Some(sb_cfg) = crate::shell::settings_prefs::supabase_config(&settings) {
+                                            let http = innertube.http.clone();
+                                            tokio::spawn(async move {
+                                                let _ = cadenza_core::supabase::push_cloud_play(&http, &sb_cfg, &uid, &song, at).await;
+                                            });
+                                        }
+                                    }
                                     None
                                 }
                                 Request::CheckpointListen(pending) => {
@@ -1172,7 +1430,10 @@ tokio::spawn(async move {
                                 Request::ClearCache => {
                                     let audio_cleared = crate::audio::disk_cache::total_bytes();
                                     crate::audio::disk_cache::clear();
-                                    let cleared = clear_covers_cache(&library) + audio_cleared;
+                                    let lyrics_cleared = crate::lyrics_cache::total_bytes();
+                                    crate::lyrics_cache::clear();
+                                    let _ = lyrics.clear_cache().await;
+                                    let cleared = clear_covers_cache(&library) + audio_cleared + lyrics_cleared;
                                     let stats = compute_storage(&library, &local).await;
                                     let _ = outgoing.send(Reply::Storage(stats));
                                     Some(Reply::Toast(if cleared > 0 {
@@ -1695,7 +1956,21 @@ tokio::spawn(async move {
                                             Ok(uid) => Some(Reply::RegisteredId(uid)),
                                             Err(err) => {
                                                 crate::diag::log(&format!("[account] sign_in_provider({provider}) failed: {err}"));
-                                                Some(Reply::Toast("Couldn't sign into your Cadenza account right now — check cadenza_logs.logs.".into()))
+                                                // Fallback to resolve_account_id if sign_in_provider RPC isn't available or overloaded
+                                                let (dc, gg) = if provider == "discord" {
+                                                    (Some(provider_user_id.as_str()), None)
+                                                } else {
+                                                    (None, Some(provider_user_id.as_str()))
+                                                };
+                                                match cadenza_core::supabase::resolve_account_id(&innertube.http, &cfg, dc, gg).await {
+                                                    Ok(uid) => Some(Reply::RegisteredId(uid)),
+                                                    Err(err2) => {
+                                                        crate::diag::log(&format!("[account] resolve_account_id fallback failed: {err2}"));
+                                                        let shown = if err2.contains("PGRST202") { &err } else { &err2 };
+                                                        let brief: String = shown.chars().take(160).collect();
+                                                        Some(Reply::Toast(format!("Account sign-in failed: {brief}")))
+                                                    }
+                                                }
                                             }
                                         }
                                     } else {
@@ -1714,7 +1989,8 @@ tokio::spawn(async move {
                                                         primary_id: Some(userid),
                                                     })
                                                 } else {
-                                                    Some(Reply::Toast("Couldn't bind that account right now — check cadenza_logs.logs.".into()))
+                                                    let brief: String = err.chars().take(160).collect();
+                                                    Some(Reply::Toast(format!("Account bind failed: {brief}")))
                                                 }
                                             }
                                         }
@@ -2052,8 +2328,18 @@ tokio::spawn(async move {
                 });
             })
             .map_err(|e| format!("Couldn't start the background worker ({e})."))?;
-        let discord = Discord::start(option_env!("DISCORD_CLIENT_ID").unwrap_or_default().to_string());
-        Ok(Self { requests, discord, replies, library_replies, link_replies, mcp_commands })
+        let discord = Discord::start_with_log(
+            option_env!("DISCORD_CLIENT_ID").unwrap_or_default().to_string(),
+            Arc::new(crate::diag::log),
+        );
+        Ok(Self {
+            requests,
+            discord,
+            replies,
+            library_replies,
+            link_replies,
+            mcp_commands,
+        })
     }
 
     pub fn home(&self) {
@@ -2532,6 +2818,22 @@ tokio::spawn(async move {
     pub fn mcp_restart(&self) {
         let _ = self.requests.send(Request::McpRestart);
     }
+
+    pub fn download_song(&self, song: SongItem, high_quality: bool) {
+        let _ = self.requests.send(Request::DownloadSong { song, high_quality });
+    }
+
+    pub fn download_playlist(&self, songs: Vec<SongItem>, name: String, high_quality: bool) {
+        let _ = self.requests.send(Request::DownloadPlaylist { songs, name, high_quality });
+    }
+
+    pub fn remove_playlist_downloads(&self, songs: Vec<SongItem>, name: String) {
+        let _ = self.requests.send(Request::RemovePlaylistDownloads { songs, name });
+    }
+
+    pub fn downloaded_ids(&self) {
+        let _ = self.requests.send(Request::DownloadedIds);
+    }
 }
 
 // last.fm sign in trades a token approved in the browser for a session, waiting up to three minutes for the approval
@@ -2577,6 +2879,36 @@ async fn discord_oauth_sign_in(
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     *cancel_slot.lock().await = Some(cancel_tx);
 
+    // 1. Try authorizing directly inside the running Discord desktop app via local IPC (no browser!)
+    #[cfg(not(target_os = "android"))]
+    {
+        let cid_owned = cid.to_string();
+        let ipc_task = tokio::task::spawn_blocking(move || {
+            cadenza_core::integrations::discord::authorize_in_discord_app(&cid_owned)
+        });
+        tokio::pin!(ipc_task);
+        let ipc_res = tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = cancel_slot.lock().await.take();
+                return None;
+            }
+            res = &mut ipc_task => res.ok(),
+        };
+        match ipc_res {
+            Some(cadenza_core::integrations::discord::DesktopAuthResult::Authorized(user)) => {
+                let _ = cancel_slot.lock().await.take();
+                cadenza_core::integrations::bring_to_front();
+                return Some(IntegrationNews::DiscordAuthorized(Ok(user)));
+            }
+            Some(cadenza_core::integrations::discord::DesktopAuthResult::Denied) => {
+                let _ = cancel_slot.lock().await.take();
+                cadenza_core::integrations::bring_to_front();
+                return Some(IntegrationNews::DiscordAuthorized(Err("Discord authorization was cancelled.".into())));
+            }
+            _ => {}
+        }
+    }
+
     let addr = format!("127.0.0.1:{}", cadenza_core::integrations::discord::OAUTH_PORT);
     let mut listener = None;
     for _ in 0..8 {
@@ -2605,7 +2937,7 @@ async fn discord_oauth_sign_in(
 
     let callback_html = oauth_callback_html("Discord", false);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let token: Option<Result<String, String>> = loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remain.is_zero() {
@@ -2623,17 +2955,30 @@ async fn discord_oauth_sign_in(
         };
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            // ignore speculative empty TCP preconnects from Brave/Chrome
+            continue;
+        }
         let req = String::from_utf8_lossy(&buf[..n]);
         let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        if path.starts_with("/favicon") {
+            let reply = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
         if path.starts_with("/token") {
             let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             if let Some(q) = path.split_once('?').map(|(_, q)| q) {
                 if let Some(tok) = q.split('&').find_map(|pair| pair.strip_prefix("access_token=")).filter(|s| !s.is_empty()) {
+                    cadenza_core::integrations::bring_to_front();
                     break Some(Ok(percent_decode_simple(tok)));
                 }
             }
+            cadenza_core::integrations::bring_to_front();
             break Some(Err("Discord authorization was cancelled.".into()));
         } else {
             let reply = format!(
@@ -2660,24 +3005,53 @@ async fn discord_oauth_sign_in(
 
 // Compact, minimal browser callback page for Google & Discord sign-in
 fn oauth_callback_html(provider: &str, instant_done: bool) -> String {
+    let return_url = "cadenza://callback";
+    let is_android = cfg!(target_os = "android");
     let initial_title = if instant_done {
         format!("{provider} connected")
     } else {
         "Connecting…".to_string()
     };
     let initial_sub = if instant_done {
-        "You can close this tab and return to Cadenza.".to_string()
+        if is_android {
+            "Returning to Cadenza…".to_string()
+        } else {
+            "You can close this tab and return to Cadenza.".to_string()
+        }
     } else {
         format!("Finishing {provider} sign-in.")
     };
+    let btn_label = if is_android { "Return to Cadenza" } else { "Close tab" };
     let script = if instant_done {
-        r#"<script>document.getElementById('c').onclick=()=>{window.close();};</script>"#.to_string()
+        if is_android {
+            format!(
+                r#"<script>
+const u='{return_url}';
+const c=document.getElementById('c');
+c.href=u;
+setTimeout(()=>{{window.location.replace(u);}},180);
+</script>"#
+            )
+        } else {
+            r#"<script>document.getElementById('c').onclick=(e)=>{e.preventDefault();window.close();};</script>"#.to_string()
+        }
+    } else if is_android {
+        format!(
+            r#"<script>
+const u='{return_url}';
+const p=new URLSearchParams(location.hash.slice(1));const tok=p.get('access_token');
+const t=document.getElementById('t'),s=document.getElementById('s'),dot=document.getElementById('d'),c=document.getElementById('c');
+c.href=u;
+if(tok){{fetch('/token?access_token='+encodeURIComponent(tok)).then(()=>{{t.textContent='{provider} connected';s.textContent='Returning to Cadenza…';dot.className='dot ok';setTimeout(()=>{{window.location.replace(u);}},180);}});}}
+else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';s.textContent='Tap below to go back to Cadenza.';dot.className='dot err';setTimeout(()=>{{window.location.replace(u);}},300);}});}}
+</script>"#
+        )
     } else {
         format!(
             r#"<script>
 const p=new URLSearchParams(location.hash.slice(1));const tok=p.get('access_token');
 const t=document.getElementById('t'),s=document.getElementById('s'),dot=document.getElementById('d');
-document.getElementById('c').onclick=()=>{{window.close();}};
+document.getElementById('c').onclick=(e)=>{{e.preventDefault();window.close();}};
 if(tok){{fetch('/token?access_token='+encodeURIComponent(tok)).then(()=>{{t.textContent='{provider} connected';s.textContent='You can close this tab and return to Cadenza.';dot.className='dot ok';}});}}
 else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';s.textContent='You can close this tab.';dot.className='dot err';}});}}
 </script>"#
@@ -2686,7 +3060,7 @@ else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';
     let dot_cls = if instant_done { "dot ok" } else { "dot" };
 
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -2704,9 +3078,9 @@ else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';
   .dot.err{{background:#f87171}}
   h1{{margin:0 0 6px;font-size:17px;font-weight:650;letter-spacing:-.015em;color:#f4f6fb}}
   p{{margin:0 0 18px;font-size:13px;line-height:1.5;color:rgba(244,246,251,.58)}}
-  button{{appearance:none;cursor:pointer;padding:7px 14px;border-radius:8px;font-size:12.5px;font-weight:600;
-    background:rgba(255,255,255,.07);color:#f4f6fb;border:1px solid rgba(255,255,255,.09);transition:background .12s}}
-  button:hover{{background:rgba(255,255,255,.12)}}
+  a.btn{{display:inline-block;text-decoration:none;cursor:pointer;padding:9px 16px;border-radius:9px;font-size:13px;font-weight:600;
+    background:#f4f6fb;color:#0c0e13;border:1px solid rgba(255,255,255,.12);transition:opacity .12s}}
+  a.btn:hover{{opacity:.9}}
 </style>
 </head>
 <body>
@@ -2718,11 +3092,11 @@ else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';
     </div>
     <h1 id="t">{initial_title}</h1>
     <p id="s">{initial_sub}</p>
-    <button id="c">Close tab</button>
+    <a id="c" class="btn" href="#">{btn_label}</a>
   </div>
   {script}
 </body>
-</html>"#
+</html>"##
     )
 }
 
@@ -3082,6 +3456,15 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
                 let subtitle = song_count_label(snap.liked_songs.len());
                 return Ok(Collection { title: "Liked songs".into(), subtitle, cover, songs: snap.liked_songs });
             }
+            if playlist_id == LOCAL_DOWNLOADS_ID {
+                let songs = tokio::task::spawn_blocking(crate::audio::disk_cache::list_downloaded_songs)
+                    .await
+                    .unwrap_or_default();
+                let cover = songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
+                let count = song_count_label(songs.len());
+                let subtitle = format!("Available offline \u{b7} {count}");
+                return Ok(Collection { title: "Downloaded music".into(), subtitle, cover, songs });
+            }
             if let Some((title, cover_choice, description, songs)) = library.playlist_songs(playlist_id).await {
                 let picked = cover_choice.filter(|c| local_image_path(c).is_some() || c.starts_with("http://") || c.starts_with("https://") || c.starts_with("link-playlist-art:"));
                 let cover = picked.or_else(|| songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty()));
@@ -3167,13 +3550,77 @@ pub fn save_picked_cover(covers_dir: &Path, playlist_id: &str, source: &Path) ->
 
 async fn compute_storage(library: &Library, local: &LocalMusic) -> StorageStats {
     let tracks = local.all().await;
-    let local_bytes: u64 = tracks.iter().map(|t| t.bytes).sum();
-    let covers_bytes = dir_bytes(&library.covers_dir()) + crate::audio::disk_cache::total_bytes();
+    let local_bytes: u64 = tracks.iter().map(|t| t.bytes).sum::<u64>() + crate::audio::disk_cache::downloads_bytes();
+    let covers_bytes = dir_bytes(&library.covers_dir())
+        + crate::audio::disk_cache::total_bytes()
+        + crate::lyrics_cache::total_bytes();
     StorageStats {
         library_bytes: library.store_size_bytes(),
         local_tracks: tracks.len(),
         local_bytes,
         covers_bytes,
+    }
+}
+
+async fn download_song_offline(innertube: &Arc<InnerTube>, song: &SongItem, high_quality: bool) -> Result<(), String> {
+    let info = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(&song.id, high_quality))
+        .await
+        .map_err(|_| "Timed out fetching audio stream.".to_string())?
+        .map_err(|e| classify_stream_error(&e))?;
+    let http = innertube.play_http();
+    let mut bytes = Vec::new();
+    let mut at = 0u64;
+    let mut total: Option<u64> = info.content_length;
+    loop {
+        let mut req = http
+            .get(&info.url)
+            .header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1))
+            .timeout(Duration::from_secs(20));
+        for (k, v) in &info.headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| "Network error while downloading.".to_string())?;
+        if total.is_none() {
+            total = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|t| t.parse::<u64>().ok())
+                .or(resp.content_length());
+        }
+        let chunk = resp.bytes().await.map_err(|_| "Interrupted while downloading.".to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+        at += chunk.len() as u64;
+        if total.is_some_and(|t| at >= t) {
+            break;
+        }
+    }
+    let meta = crate::audio::disk_cache::CachedMeta {
+        codec: info.codec,
+        mime: info.mime_type,
+        sample_rate: info.sample_rate,
+        bitrate: info.bitrate,
+        loudness_db: info.loudness_db,
+        duration: info.approx_duration.or(song.duration.map(|d| d as f64)),
+        file_size: bytes.len() as u64,
+        song: Some(song.clone()),
+    };
+    let sid = song.id.clone();
+    let ok = tokio::task::spawn_blocking(move || crate::audio::disk_cache::save_download(&sid, &bytes, &meta))
+        .await
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err("Couldn't save the audio file to storage.".into())
     }
 }
 
@@ -3251,7 +3698,7 @@ async fn supabase_google_oauth_sign_in(
         Err(String),
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let outcome: Option<OAuthOutcome> = loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remain.is_zero() {
@@ -3266,8 +3713,17 @@ async fn supabase_google_oauth_sign_in(
         };
         let mut buf = [0u8; 4096];
         let n = stream.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
         let req = String::from_utf8_lossy(&buf[..n]);
         let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+        if path.starts_with("/favicon") {
+            let reply = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            continue;
+        }
         if path.starts_with("/callback") && path.contains("code=") {
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3276,6 +3732,8 @@ async fn supabase_google_oauth_sign_in(
             );
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            cadenza_core::integrations::bring_to_front();
             if let Some(code) = path
                 .split_once('?')
                 .and_then(|(_, q)| q.split('&').find_map(|pair| pair.strip_prefix("code=")))
@@ -3288,6 +3746,8 @@ async fn supabase_google_oauth_sign_in(
             let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            cadenza_core::integrations::bring_to_front();
             if let Some(q) = path.split_once('?').map(|(_, q)| q) {
                 if let Some(tok) = q.split('&').find_map(|pair| pair.strip_prefix("access_token=")).filter(|s| !s.is_empty()) {
                     break Some(OAuthOutcome::SupabaseToken(percent_decode_simple(tok)));
@@ -3597,8 +4057,9 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
         // asked for each piece, so a song still downloading moves onto the new connections once playback starts fresh
         let http = innertube.play_http();
         let mut fetched = None;
+        let chunk_size = if at == 0 { FIRST_DOWNLOAD_CHUNK } else { DOWNLOAD_CHUNK };
         for attempt in 0..DOWNLOAD_TRIES {
-            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
+            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + chunk_size - 1)).timeout(Duration::from_secs(20));
             for (k, v) in &info.headers {
                 request = request.header(k, v);
             }
@@ -3640,6 +4101,7 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
                             loudness_db: info.loudness_db,
                             duration: info.approx_duration,
                             file_size: bytes.len() as u64,
+                            song: None,
                         };
                         let sid = song_id.clone();
                         tokio::task::spawn_blocking(move || {

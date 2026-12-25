@@ -22,8 +22,8 @@ use symphonia::core::units::Time;
 // the resampler takes the song this many frames at a time
 const CHUNK: usize = 1024;
 
-// the next song only opens once this much of it has arrived, so opening it never stalls the one still playing
-const NEXT_READY_BYTES: usize = 192 * 1024;
+// the next song opens once ~5 seconds of audio have arrived, so gapless/crossfade and Next skips are instant
+const NEXT_READY_BYTES: usize = 96 * 1024;
 
 pub(crate) enum Command {
     Load { buffer: Arc<StreamBuffer>, gain: f32, duration: f64 },

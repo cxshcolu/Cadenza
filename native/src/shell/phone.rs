@@ -16,13 +16,13 @@ const SIDE: f32 = 14.0;
 // how far pages keep their words from the screen's edges
 pub(super) const GUTTER: f32 = 20.0;
 
-// home, search, library and local, then the mochy tab, which opens settings the way the phone's own mochy tab does
+// home, search, library, stats, and the cadenza settings tab
 const TABS: [(&str, &str); 5] = [
     ("home", "homeFilled"),
     ("search", "searchFilled"),
     ("library", "libraryFilled"),
-    ("folder", "folderFilled"),
-    ("mochy", "mochy"),
+    ("chart", "chart"),
+    ("cadenza", "cadenza"),
 ];
 
 // the parts of the screen the notch, the status bar and the home bar keep for themselves, in points
@@ -66,7 +66,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 }
 
 pub(super) fn clicks(shell: &mut Shell, ui: &mut Ui) {
-    for (i, tab) in [Tab::Home, Tab::Search, Tab::Library, Tab::Local].into_iter().enumerate() {
+    for (i, tab) in [Tab::Home, Tab::Search, Tab::Library, Tab::Stats].into_iter().enumerate() {
         if ui.clicked(id_at("phone-tab", i)) {
             go_to(shell, ui, tab);
         }
@@ -78,7 +78,19 @@ pub(super) fn clicks(shell: &mut Shell, ui: &mut Ui) {
         shell.settings_ui.phone_page = false;
     }
     if ui.clicked(id("mini-body")) && shell.current.is_some() {
+        if shell.settings_ui.open {
+            shell.settings_ui.close(&shell.backend);
+            ui.blur();
+        }
         shell.full_open = true;
+    }
+    if ui.clicked(id("mini-like")) {
+        if let Some(song) = shell.current.clone().filter(|_| shell.steer.is_none()) {
+            if !shell.liked_ids.remove(&song.id) {
+                shell.liked_ids.insert(song.id.clone());
+            }
+            shell.backend.toggle_like(song);
+        }
     }
     if ui.clicked(id("mini-play")) {
         shell.toggle_play();
@@ -133,13 +145,29 @@ fn mini<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
     let duration = shell.duration();
     let progress = if duration > 0.0 { (shell.position() / duration) as f32 } else { 0.0 };
 
+    let like_id = id("mini-like");
     let play_id = id("mini-play");
     let next_id = id("mini-next");
+    let liked = shell.current_liked();
+    let like_fill = ui.anim(id("mini-like-fill"), if liked { 1.0 } else { 0.0 }, 0.24, Curve::Ios);
+    let like_pop = 1.0 + 0.22 * (like_fill * std::f32::consts::PI).sin();
+    let like_scale = bounce(ui, like_id, 1.0, 0.84) * like_pop;
     let play_scale = bounce(ui, play_id, 1.0, 0.86);
     let next_scale = bounce(ui, next_id, 1.0, 0.86);
     let went_on = ui.clicked(next_id);
-    let play = row().id(play_id).size(42.0, 42.0).center().no_shrink().scale(play_scale).child(play_glyph(ui, play_id, shell.playing(), (16.0, 18.0), Color::WHITE));
-    let next = row().id(next_id).size(42.0, 42.0).center().no_shrink().scale(next_scale).child(skip_glyph(ui, next_id, false, went_on, (20.0, 14.0), Color::WHITE));
+    let acc = crate::theme::accent();
+    let like_col = Color::WHITE.with_alpha(0.72).lerp(acc, like_fill);
+    let like = (shell.steer.is_none()).then(|| {
+        row()
+            .id(like_id)
+            .size(36.0, 36.0)
+            .center()
+            .no_shrink()
+            .scale(like_scale)
+            .child(icon(if liked { "heartFilled" } else { "heart" }, 17.5, like_col))
+    });
+    let play = row().id(play_id).size(38.0, 38.0).center().no_shrink().scale(play_scale).child(play_glyph(ui, play_id, shell.playing(), (16.0, 18.0), Color::WHITE));
+    let next = row().id(next_id).size(38.0, 38.0).center().no_shrink().scale(next_scale).child(skip_glyph(ui, next_id, false, went_on, (19.0, 13.5), Color::WHITE));
 
     let line = div()
         .absolute(None, Some(16.0), Some(0.0), Some(16.0))
@@ -147,24 +175,35 @@ fn mini<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
         .radius(1.0)
         .bg(Color::WHITE.with_alpha(0.12))
         .clip()
-        .child(div().absolute(Some(0.0), None, Some(0.0), Some(0.0)).w_pct(progress.clamp(0.0, 1.0)).bg(Color::WHITE.with_alpha(0.9)));
+        .child(div().absolute(Some(0.0), None, Some(0.0), Some(0.0)).w_pct(progress.clamp(0.0, 1.0)).bg(acc.lerp(Color::WHITE, 0.25)));
 
     let me = id("mini-body");
     let press = bounce(ui, me, 1.0, 0.98);
+    let lg = crate::theme::is_liquid_glass();
+    let blur = if lg { crate::theme::liquid_blur().min(16.0) } else { GLASS_BLUR };
+    let sat = if lg { crate::theme::liquid_sat() } else { GLASS_SATURATION };
+    let bg = if lg { Color::hex(0x10141f).with_alpha(0.56) } else { GLASS_TINT };
+    let rim = if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.08) };
     row()
         .id(me)
         .w_full()
         .h(MINI_H)
-        .gap(11.0)
+        .gap(8.0)
         .pad(9.0, 6.0, 9.0, 9.0)
-        .radius(18.0)
+        .radius(16.0)
         .align_center()
-        .glass(GLASS_BLUR, GLASS_SATURATION)
-        .bg(GLASS_TINT)
-        .stroke(0.75, Color::WHITE.with_alpha(0.06))
+        .glass(blur, sat)
+        .bg(bg)
+        .stroke(if lg { 1.1 } else { 0.75 }, rim)
         .shadow(10.0, 28.0, Color::BLACK.with_alpha(0.42))
         .clip()
         .scale(press)
+        .child_if(lg, || {
+            div()
+                .absolute(Some(0.0), Some(0.0), None, Some(0.0))
+                .h(20.0)
+                .bg_vertical(crate::theme::liquid_sheen(), Color::TRANSPARENT)
+        })
         .child(art)
         .child(
             col()
@@ -174,12 +213,13 @@ fn mini<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32) -> El<'a> {
                 .child(text(title, bold(13.5, TEXT).lines(1)))
                 .child(text(artist, font(12.0, TEXT_SECONDARY).lines(1))),
         )
+        .child_opt(like)
         .child(play)
         .child(next)
         .child(line)
 }
 
-// four tabs in one glass pill, with a lighter pill sliding under the one that's open
+// five tabs in one Vitro Liquid Glass pill, with a refracting Liquid Glass lens sliding smoothly under the active tab
 fn tabs<'a>(shell: &Shell, ui: &mut Ui, width: f32) -> El<'a> {
     const PAD: f32 = 6.0;
     let open = if shell.settings_ui.open {
@@ -188,29 +228,63 @@ fn tabs<'a>(shell: &Shell, ui: &mut Ui, width: f32) -> El<'a> {
         match shell.tab {
             Tab::Home => 0,
             Tab::Search => 1,
-            Tab::Library | Tab::Stats => 2,
-            Tab::Local => 3,
+            Tab::Library | Tab::Local => 2,
+            Tab::Stats => 3,
         }
     };
+    let acc = crate::theme::accent();
+    let lg = crate::theme::is_liquid_glass();
     let slot = (width - PAD * 2.0) / TABS.len() as f32;
     let at = ui.anim(id("phone-tab-at"), open as f32, 0.34, Curve::Ios);
-    let lit = div().absolute(Some(PAD), None, Some(PAD), Some(PAD + at * slot)).w(slot).radius((NAV_H - PAD * 2.0) * 0.5).bg(Color::WHITE.with_alpha(0.14));
+    let vel = (at - open as f32).abs().clamp(0.0, 1.0);
+    let lens_h = NAV_H - PAD * 2.0;
+    let mut lit = div()
+        .absolute(Some(PAD), None, Some(PAD), Some(PAD + at * slot))
+        .w(slot)
+        .radius(13.0);
+    if lg {
+        lit = lit
+            .glass(crate::theme::liquid_blur().min(12.0), crate::theme::liquid_sat() * 1.15)
+            .bg(Color::WHITE.with_alpha(0.14 + 0.08 * vel).lerp(acc.with_alpha(0.24), 0.45))
+            .stroke(1.15, Color::WHITE.with_alpha(0.36 + 0.18 * vel))
+            .clip()
+            .child(
+                div()
+                    .absolute(Some(0.0), Some(0.0), None, Some(0.0))
+                    .h(lens_h * 0.48)
+                    .bg_vertical(Color::WHITE.with_alpha(0.22), Color::TRANSPARENT),
+            );
+    } else {
+        lit = lit.bg(acc.with_alpha(0.20));
+    }
+    let blur = if lg { crate::theme::liquid_blur().min(16.0) } else { GLASS_BLUR };
+    let sat = if lg { crate::theme::liquid_sat() } else { GLASS_SATURATION };
+    let bg = if lg { Color::hex(0x10141f).with_alpha(0.56) } else { GLASS_TINT };
+    let rim = if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.08) };
     let mut pill = row()
         .w_full()
         .h(NAV_H)
         .p(PAD)
-        .radius(NAV_H * 0.5)
-        .glass(GLASS_BLUR, GLASS_SATURATION)
-        .bg(GLASS_TINT)
-        .stroke(0.75, Color::WHITE.with_alpha(0.06))
+        .radius(18.0)
+        .glass(blur, sat)
+        .bg(bg)
+        .stroke(if lg { 1.15 } else { 0.75 }, rim)
         .shadow(12.0, 32.0, Color::BLACK.with_alpha(0.48))
+        .clip()
+        .child_if(lg, || {
+            div()
+                .absolute(Some(0.0), Some(0.0), None, Some(0.0))
+                .h(22.0)
+                .bg_vertical(crate::theme::liquid_sheen(), Color::TRANSPARENT)
+        })
         .child(lit);
     for (i, (rest, filled)) in TABS.into_iter().enumerate() {
         let me = id_at("phone-tab", i);
         let press = bounce(ui, me, 1.0, 0.86);
         let on = i == open;
         let glyph = if on { filled } else { rest };
-        pill = pill.child(row().id(me).w(slot).h_full().center().scale(press).child(icon(glyph, 22.0, Color::WHITE.with_alpha(if on { 1.0 } else { 0.62 }))));
+        let col = if on { acc } else { Color::WHITE.with_alpha(0.62) };
+        pill = pill.child(row().id(me).w(slot).h_full().center().scale(press).child(icon(glyph, 22.0, col)));
     }
     pill
 }

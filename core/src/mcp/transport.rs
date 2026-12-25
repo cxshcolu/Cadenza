@@ -697,7 +697,6 @@ pub fn mcp_setup_prompt(executable: &Path) -> String {
     )
 }
 
-/// Sliding-window rate limiter matching Echo Music Desktop's `mcpcontrol.Limiter`.
 #[derive(Default)]
 pub struct Limiter {
     times: VecDeque<Instant>,

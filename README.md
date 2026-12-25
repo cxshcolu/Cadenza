@@ -4,11 +4,10 @@
 
   <h1>Cadenza</h1>
 
-  <p>A native, GPU-accelerated desktop music player with streaming &amp; local playback, on-demand music videos, real-time Audio Lab DSP, synced karaoke lyrics, and custom wallpapers.</p>
+  <p>A fast music player for Windows.</p>
 
   <p>
     <img src="https://img.shields.io/badge/license-GPL--3.0-f5a623?style=flat-square" alt="License: GPL-3.0"/>
-    <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20wgpu-1b1f2a?style=flat-square" alt="Built with Rust and wgpu"/>
     <img src="https://img.shields.io/badge/platform-Windows-34d399?style=flat-square" alt="Platform: Windows"/>
   </p>
 
@@ -16,53 +15,38 @@
 
 ---
 
-## About
+## Features
 
-**Cadenza** is a fast, pure-Rust desktop music player built on `wgpu` and custom native UI. It combines lossless local playback, online streaming, hardware-accelerated music videos, real-time audio effects, and a Studio Slate + Liquid Glass interface into a lightweight native binary.
+- **Music & Local Files:** Stream songs, play local audio files, browse Home and Daily Mixes, and save songs for offline listening.
+- **Music Videos:** Switch between audio and music videos with captions.
+- **Audio Lab:** Equalizer, 8D Audio, Reverb, Speed & Vibe, Peak Limiter, and smooth song transitions.
+- **Synced Lyrics:** Word-by-word lyrics, ad-libs, duet layout, romanization, and translation.
+- **Custom Looks:** Liquid Glass style, accent colors, animated covers, and custom image, GIF, or video wallpapers.
+- **Sync & Integrations:** Link Discord or Google to sync playlists and likes, show Discord Rich Presence, import from Spotify, and track your listening stats.
 
 ---
 
-## Features
+## Platforms
 
-- **Streaming & Local Playback** — Search, personalized Home recommendations, Daily Mixes, playlists with Backdrop artwork, autoplay radio, on-device audio disk caching, and in-place local audio playback (`FLAC`, `MP3`, `M4A`, `ALAC`, `WAV`, `OGG`, `Opus`).
-- **On-Demand Music Video Mode** — Switch seamlessly between studio audio and full-window music videos with hardware-accelerated decoding, quality selection (`480p` / `720p` / `1080p`), SponsorBlock intro sync, and customizable karaoke captions (`CC`).
-- **Audio Lab & Speed / Vibe** — 6-band parametric equalizer with AutoEq headphone profiles, **Slowed**, **Slowed + Reverb**, **Nightcore**, **Daycore**, custom playback speed, stereo **Reverb**, **8D Audio**, **Peak Limiter**, and a real-time audio visualizer.
-- **Synced Karaoke Lyrics** — Word-by-word lyrics, local `.lrc` and embedded tag support, per-song timing offset, Japanese/Chinese/Korean romanization & Hangul readings, and optional lyrics translation.
-- **Customisation & Liquid Glass** — Custom workspace wallpapers (`PNG`, `JPG`, `WebP`, animated `GIF`, and looping `.mp4` up to 30s) with live opacity & blur controls, accent color themes, ambient particles, and frosted **Liquid Glass** surfaces.
-- **Spotify Playlist Import** — Paste any public Spotify playlist, album, or track link (including cover art) or import private playlists & Liked Songs from **Exportify** (`.csv`) and Spotify JSON exports.
-- **Accounts, Bindings & Integrations** — Bind Discord and/or Google to a single Cadenza ID with cloud playlist & likes sync, built-in **Discord Rich Presence** (local IPC, no login required), **Last.fm** & **ListenBrainz** scrobbling, native OS media controls (SMTC / MPRIS), and automatic GitHub Releases updates.
-- **Listening Statistics** — Dedicated Statistics view with play counts, listening time, top artists, and top tracks.
+- **Cadenza Desktop:** [github.com/cxshcolu/Cadenza](https://github.com/cxshcolu/Cadenza)
+- **Cadenza Mobile:** [github.com/cxshcolu/Cadenza-App](https://github.com/cxshcolu/Cadenza-App)
 
 ---
 
 ## Downloads
 
-Prebuilt installers and binaries are available on the [GitHub Releases](https://github.com/cxshcolu/Cadenza/releases) page.
+Get the latest Windows installer on [GitHub Releases](https://github.com/cxshcolu/Cadenza/releases).
 
 ---
 
-## Building from Source
-
-### Prerequisites
-- [Rust](https://rustup.rs/) (stable toolchain)
-
-### Optional Local Configuration
-Cadenza builds and runs out of the box with no credentials required. To enable optional OAuth sign-in or cloud sync in your own local build, copy `.cargo/config.toml.example` to `.cargo/config.toml` (gitignored) and fill in your own values:
+## Build from Source
 
 ```bash
-cp .cargo/config.toml.example .cargo/config.toml
 cargo run --release
 ```
 
 ---
 
-## Project Structure
-
-- `core/` (`cadenza-core`) — Streaming client, SQLite library & recommendation engine, local file scanner, lyrics providers/parser/translation, Spotify importer, Discord IPC, scrobbling, and GitHub auto-updater.
-- `native/` (`cadenza-native`) — GPU-accelerated UI (`wgpu`, `winit`, `taffy`, `cosmic-text`), audio playback & DSP chain (`symphonia`, `cpal`, `rubato`), Media Foundation video & wallpaper decoding, and desktop shell.
-
----
-
 ## License
 
-Cadenza is free, open-source software licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license terms and third-party attributions.
+Licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

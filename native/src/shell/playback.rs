@@ -333,10 +333,14 @@ impl Shell {
             let hq = canvas_high_quality(&self.settings);
             if animated_covers_enabled(&self.settings) {
                 self.backend.canvas(song.clone(), hq);
+                if let Some(next_song) = self.queue.get(self.index + 1).cloned() {
+                    self.backend.canvas(next_song, hq);
+                }
             }
             if self.video_mode && song.source.as_deref() != Some("local") {
                 self.video_loading = true;
-                self.backend.video_stream(song.clone(), self.video_quality);
+                let max_h = if self.phone { self.video_quality.min(480) } else { self.video_quality };
+                self.backend.video_stream(song.clone(), max_h);
             } else {
                 self.video_loading = false;
             }
@@ -374,9 +378,10 @@ impl Shell {
         if self.current.is_none() {
             return;
         }
-        // after a song failed or stopped nothing is loaded, so play tries it again
+        // after a song failed, retry with a fresh stream; after a session restore or stop, use the disk cache for instant playback
         if !self.player.has_song() && self.play.want_now.is_none() {
-            self.start_index(self.index, true);
+            let needs_fresh = self.play.failures > 0 || self.player.error().is_some();
+            self.start_index(self.index, needs_fresh);
             return;
         }
         if self.player.paused() {
@@ -740,7 +745,11 @@ impl Shell {
             return;
         }
         let (position, duration) = (self.player.position(), self.player.duration());
-        if duration <= 0.0 || duration - position > PREFETCH_LEAD + self.player.crossfade() as f64 {
+        // Prefetch the next song as soon as the current song has played smoothly for 4s (or in the final PREFETCH_LEAD window)
+        // so tapping Next is instant (0ms) and gapless/crossfade never stalls.
+        let ready_early = position >= 4.0 && !self.player.buffering();
+        let near_end = duration > 0.0 && duration - position <= PREFETCH_LEAD + self.player.crossfade() as f64;
+        if !ready_early && !near_end {
             return;
         }
         self.play.want_next = Some(next.clone());

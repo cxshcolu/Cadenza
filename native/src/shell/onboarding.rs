@@ -203,6 +203,11 @@ impl OnboardingUi {
         self.sync_profile_from_settings(settings);
     }
 
+    pub(crate) fn launch_skip_splash(&mut self, settings: &cadenza_core::library::AppSettings) {
+        self.launch(settings);
+        self.step = Step::Preferences;
+    }
+
     pub(crate) fn launch_at(&mut self, step: Step, modal: PhoneModal, settings: &cadenza_core::library::AppSettings) {
         self.launch(settings);
         self.step = step;
@@ -313,10 +318,7 @@ impl OnboardingUi {
         let (tx, rx) = mpsc::channel();
         self.avatar_rx = Some(rx);
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("Choose a profile picture")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file();
+            let picked = crate::system::pick_file_now("Choose a profile picture", "Images", &["png", "jpg", "jpeg", "webp"]);
             let _ = tx.send(picked);
         });
     }
@@ -325,10 +327,7 @@ impl OnboardingUi {
         let (tx, rx) = mpsc::channel();
         self.banner_rx = Some(rx);
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("Choose a profile banner")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                .pick_file();
+            let picked = crate::system::pick_file_now("Choose a profile banner", "Images", &["png", "jpg", "jpeg", "webp"]);
             let _ = tx.send(picked);
         });
     }
@@ -845,14 +844,12 @@ fn draw_preferences(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syst
             .child(text(label, bold(12.5, if active { BG } else { TEXT_SECONDARY.lerp(TEXT, h) })))
     };
 
+    let mobile_pref = shell.phone || full.w < 560.0;
     let toggle_card = |ui: &mut Ui, me: Id, glyph: &'static str, title: &'static str, sub: &'static str, on: bool| {
         let h = hover(ui, me);
-        row()
-            .id(me)
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .p(14.0)
+        let mut r = row().id(me);
+        r = if mobile_pref { r.w_full() } else { r.w(0.0).grow(1.0).min_w(0.0) };
+        r.p(14.0)
             .gap(12.0)
             .radius(14.0)
             .align_center()
@@ -879,18 +876,24 @@ fn draw_preferences(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syst
         qual_bar = qual_bar.child(seg_btn(ui, id_at("ob-pref-vq", i), label, vid_q == *qh));
     }
 
-    let px = (full.w * 0.08).clamp(36.0, 96.0);
-    let content = col()
+    let mobile = shell.phone || full.w < 560.0;
+    let px = if mobile { 18.0 } else { (full.w * 0.08).clamp(36.0, 96.0) };
+    let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+    let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
+
+    let mut content = col()
         .w_full()
         .max_w(880.0)
-        .gap(16.0)
+        .gap(if mobile { 14.0 } else { 16.0 })
         .child(
             col()
                 .gap(4.0)
-                .child(text("Set up your player", bold(32.0, TEXT).tracking(-0.03)))
-                .child(text("Pick how Cadenza looks and transitions between tracks. Everything can be changed later in Preferences.", font(14.0, TEXT_SECONDARY))),
-        )
-        .child(
+                .child(text("Set up your player", bold(if mobile { 25.0 } else { 32.0 }, TEXT).tracking(-0.03)))
+                .child(text("Pick how Cadenza looks and transitions between tracks. Everything can be changed later in Settings.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY))),
+        );
+
+    if !mobile {
+        content = content.child(
             col()
                 .w_full()
                 .gap(8.0)
@@ -902,70 +905,93 @@ fn draw_preferences(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syst
                         .child(style_card(ui, id("ob-pref-edge"), "Edge-to-Edge", "Full-bleed artwork melting into lyrics", false, !square))
                         .child(style_card(ui, id("ob-pref-square"), "Square Card", "Centered album cover with clean lyrics", true, square)),
                 ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .align_start()
-                .child(
-                    col()
-                        .gap(8.0)
-                        .child(text("TRACK TRANSITIONS", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
-                        .child(trans_bar),
-                )
-                .child(
-                    col()
-                        .gap(8.0)
-                        .child(text("MUSIC VIDEO QUALITY", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
-                        .child(qual_bar),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(text("EXPERIENCE", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .child(toggle_card(ui, id("ob-pref-cc"), "lyrics", "Karaoke Captions", "Synced subtitles on videos", vid_cc))
-                        .child(toggle_card(ui, id("ob-pref-norm"), "volume", "Even out songs", "Match track loudness", norm)),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .child(toggle_card(ui, id("ob-pref-cov"), "album", "Animated covers", "Motion artwork in player", anim_cov))
-                        .child(toggle_card(ui, id("ob-pref-glass"), "sparkles", "Liquid Glass", "Transparent glass surfaces", liquid)),
-                )
-                .child(row().w_full().child(toggle_card(
-                    ui,
-                    id("ob-pref-telemetry"),
-                    "chart",
-                    "Anonymized Telemetry (Opt-In)",
-                    "Helps Cadenza deliver far better music recommendations (off by default)",
-                    telemetry,
-                ))),
         );
+    }
+
+    let trans_col = col()
+        .gap(8.0)
+        .child(text("TRACK TRANSITIONS", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
+        .child(trans_bar);
+    let qual_col = col()
+        .gap(8.0)
+        .child(text("MUSIC VIDEO QUALITY", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
+        .child(qual_bar);
+    content = if mobile {
+        content.child(trans_col).child(qual_col)
+    } else {
+        content.child(row().w_full().gap(16.0).align_start().child(trans_col).child(qual_col))
+    };
+
+    let experience = if mobile {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("EXPERIENCE", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
+            .child(toggle_card(ui, id("ob-pref-cc"), "lyrics", "Karaoke Captions", "Synced subtitles on videos", vid_cc))
+            .child(toggle_card(ui, id("ob-pref-norm"), "volume", "Even out songs", "Match track loudness", norm))
+            .child(toggle_card(ui, id("ob-pref-cov"), "album", "Animated covers", "Motion artwork in player", anim_cov))
+            .child(toggle_card(ui, id("ob-pref-glass"), "sparkles", "Liquid Glass", "Transparent glass surfaces", liquid))
+            .child(toggle_card(
+                ui,
+                id("ob-pref-telemetry"),
+                "chart",
+                "Anonymized Telemetry (Opt-In)",
+                "Helps improve music recommendations (off by default)",
+                telemetry,
+            ))
+    } else {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("EXPERIENCE", bold(11.0, TEXT_TERTIARY).tracking(0.08)))
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(toggle_card(ui, id("ob-pref-cc"), "lyrics", "Karaoke Captions", "Synced subtitles on videos", vid_cc))
+                    .child(toggle_card(ui, id("ob-pref-norm"), "volume", "Even out songs", "Match track loudness", norm)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(toggle_card(ui, id("ob-pref-cov"), "album", "Animated covers", "Motion artwork in player", anim_cov))
+                    .child(toggle_card(ui, id("ob-pref-glass"), "sparkles", "Liquid Glass", "Transparent glass surfaces", liquid)),
+            )
+            .child(row().w_full().child(toggle_card(
+                ui,
+                id("ob-pref-telemetry"),
+                "chart",
+                "Anonymized Telemetry (Opt-In)",
+                "Helps Cadenza deliver far better music recommendations (off by default)",
+                telemetry,
+            )))
+    };
+    content = content.child(experience);
 
     let footer = row()
         .w_full()
         .justify_between()
         .align_center()
+        .margin(10.0, 0.0, 0.0, 0.0)
         .child(secondary_cta(ui, id("ob-pref-skip"), "Skip"))
         .child(primary_cta(ui, id("ob-pref-next"), "CONTINUE", true));
+
+    let middle = if mobile {
+        col().scroll_y(id("ob-pref-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).child(content)
+    } else {
+        col().w_full().grow(1.0).justify_center().child(content)
+    };
 
     let page = col()
         .w_full()
         .h_full()
         .justify_between()
-        .pad(44.0, px, 34.0, px)
+        .pad(top_p, px, bot_p, px)
         .opacity(enter_t)
         .offset(0.0, 14.0 * (1.0 - enter_t))
         .child(header_bar("Player Preferences", 1, 5))
-        .child(col().w_full().grow(1.0).justify_center().child(content))
+        .child(middle)
         .child(footer);
 
     ui.render(scene, text_system, page, full);
@@ -996,6 +1022,11 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         }
     }
 
+    let mobile = shell.phone || full.w < 560.0;
+    let px = if mobile { 18.0 } else { (full.w * 0.08).clamp(36.0, 96.0) };
+    let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+    let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
+    let card_w = if mobile { ((full.w - px * 2.0 - 10.0) * 0.5).max(140.0) } else { 164.0 };
     let scale = scene.scale();
     let mut genre_grid = row().w_full().wrap().gap(10.0);
     for (i, &(g, top_hex, bot_hex)) in GENRES.iter().enumerate() {
@@ -1023,7 +1054,7 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
 
         let card = row()
             .id(me)
-            .size(164.0, 84.0)
+            .size(card_w, if mobile { 74.0 } else { 84.0 })
             .px(12.0)
             .gap(10.0)
             .radius(14.0)
@@ -1058,7 +1089,6 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         genre_grid = genre_grid.child(card);
     }
 
-    let px = (full.w * 0.08).clamp(36.0, 96.0);
     let content = col()
         .w_full()
         .max_w(880.0)
@@ -1066,8 +1096,8 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         .child(
             col()
                 .gap(4.0)
-                .child(text("Pick your favorite genres", bold(32.0, TEXT).tracking(-0.03)))
-                .child(text("Select as many genres as you enjoy — Cadenza will tailor your Home feed around them.", font(14.0, TEXT_SECONDARY))),
+                .child(text("Pick your favorite genres", bold(if mobile { 25.0 } else { 32.0 }, TEXT).tracking(-0.03)))
+                .child(text("Select as many genres as you enjoy — Cadenza will tailor your Home feed around them.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY))),
         )
         .child(genre_grid);
 
@@ -1075,6 +1105,7 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         .w_full()
         .justify_between()
         .align_center()
+        .margin(10.0, 0.0, 0.0, 0.0)
         .child(
             row()
                 .gap(10.0)
@@ -1083,15 +1114,21 @@ fn draw_genres(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         )
         .child(primary_cta(ui, id("ob-gen-next"), "CONTINUE", true));
 
+    let middle = if mobile {
+        col().scroll_y(id("ob-gen-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).child(content)
+    } else {
+        col().w_full().grow(1.0).justify_center().child(content)
+    };
+
     let page = col()
         .w_full()
         .h_full()
         .justify_between()
-        .pad(44.0, px, 34.0, px)
+        .pad(top_p, px, bot_p, px)
         .opacity(enter_t)
         .offset(0.0, 14.0 * (1.0 - enter_t))
         .child(header_bar("Preferred Genres", 2, 5))
-        .child(col().w_full().grow(1.0).justify_center().child(content))
+        .child(middle)
         .child(footer);
 
     ui.render(scene, text_system, page, full);
@@ -1273,7 +1310,10 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         );
     }
 
-    let px = (full.w * 0.08).clamp(36.0, 96.0);
+    let mobile = shell.phone || full.w < 560.0;
+    let px = if mobile { 18.0 } else { (full.w * 0.08).clamp(36.0, 96.0) };
+    let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+    let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
     let mut content = col()
         .w_full()
         .max_w(880.0)
@@ -1281,8 +1321,8 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         .child(
             col()
                 .gap(4.0)
-                .child(text("Choose artists you love", bold(32.0, TEXT).tracking(-0.03)))
-                .child(text("Pick any artists you listen to — search for anyone and add as many as you want.", font(14.0, TEXT_SECONDARY))),
+                .child(text("Choose artists you love", bold(if mobile { 25.0 } else { 32.0 }, TEXT).tracking(-0.03)))
+                .child(text("Pick any artists you listen to — search for anyone and add as many as you want.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY))),
         )
         .child(div().w_full().max_w(400.0).child(search_field));
     if !shell.onboarding.picked_artists.is_empty() {
@@ -1294,6 +1334,7 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         .w_full()
         .justify_between()
         .align_center()
+        .margin(10.0, 0.0, 0.0, 0.0)
         .child(
             row()
                 .gap(10.0)
@@ -1302,15 +1343,21 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         )
         .child(primary_cta(ui, id("ob-art-next"), if has_any { "BUILD MY FEED" } else { "CONTINUE" }, true));
 
+    let middle = if mobile {
+        col().scroll_y(id("ob-art-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).child(content)
+    } else {
+        col().w_full().grow(1.0).justify_center().child(content)
+    };
+
     let page = col()
         .w_full()
         .h_full()
         .justify_between()
-        .pad(44.0, px, 34.0, px)
+        .pad(top_p, px, bot_p, px)
         .opacity(enter_t)
         .offset(0.0, 14.0 * (1.0 - enter_t))
         .child(header_bar("Preferred Artists", 3, 5))
-        .child(col().w_full().grow(1.0).justify_center().child(content))
+        .child(middle)
         .child(footer);
 
     ui.render(scene, text_system, page, full);
@@ -1731,15 +1778,19 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
                 acc,
             ));
 
+        let mobile = shell.phone || full.w < 560.0;
+        let px_p = if mobile { 18.0 } else { px };
+        let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+        let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
         let page = col()
             .w_full()
             .h_full()
             .justify_between()
-            .pad(44.0, px, 34.0, px)
+            .pad(top_p, px_p, bot_p, px_p)
             .opacity(enter_t)
             .offset(0.0, 14.0 * (1.0 - enter_t))
             .child(header_bar("Profile", 4, 5))
-            .child(col().w_full().grow(1.0).justify_center().align_center().child(content))
+            .child(col().scroll_y(id("ob-prof-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).align_center().child(content))
             .child(row().w_full().child(secondary_cta(ui, id("ob-prof-back"), "Back")));
 
         ui.render(scene, text_system, page, full);
@@ -1838,12 +1889,17 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
             .child(text(label, bold(12.5, TEXT)))
     };
 
+    let mobile = shell.phone || full.w < 560.0;
+    let px_g = if mobile { 18.0 } else { px };
+    let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+    let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
+
     let mut left_col = col()
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
-        .max_w(430.0)
+        .max_w(if mobile { full.w } else { 430.0 })
         .gap(12.0)
-        .child(text("Create your guest profile", bold(30.0, TEXT).tracking(-0.03)))
+        .child(text("Create your guest profile", bold(if mobile { 24.0 } else { 30.0 }, TEXT).tracking(-0.03)))
         .child(text("Only a username is required. Avatar and banner are optional.", font(13.5, TEXT_SECONDARY)))
         .child(div().w_full().margin(4.0, 0.0, 0.0, 0.0).child(field));
     if shell.onboarding.name_error {
@@ -1852,6 +1908,7 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
     left_col = left_col
         .child(
             row()
+                .wrap()
                 .gap(8.0)
                 .margin(4.0, 0.0, 0.0, 0.0)
                 .child(small_btn(ui, id("ob-avatar-pick"), "profile", "Upload photo"))
@@ -1865,18 +1922,30 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
                 .child(swatch_row),
         );
 
-    let split = row()
-        .w_full()
-        .max_w(880.0)
-        .gap(36.0)
-        .align_center()
-        .child(left_col)
-        .child(preview_card);
+    let middle = if mobile {
+        let stacked = col()
+            .w_full()
+            .gap(20.0)
+            .align_center()
+            .child(preview_card)
+            .child(left_col);
+        col().scroll_y(id("ob-guest-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).child(stacked)
+    } else {
+        let split = row()
+            .w_full()
+            .max_w(880.0)
+            .gap(36.0)
+            .align_center()
+            .child(left_col.grow(1.0))
+            .child(preview_card);
+        col().w_full().grow(1.0).justify_center().child(split)
+    };
 
     let footer = row()
         .w_full()
         .justify_between()
         .align_center()
+        .margin(10.0, 0.0, 0.0, 0.0)
         .child(secondary_cta(ui, id("ob-prof-back"), "Back"))
         .child(primary_cta(ui, id("ob-prof-next"), "CONTINUE", has_name));
 
@@ -1884,11 +1953,11 @@ fn draw_profile(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         .w_full()
         .h_full()
         .justify_between()
-        .pad(44.0, px, 34.0, px)
+        .pad(top_p, px_g, bot_p, px_g)
         .opacity(enter_t)
         .offset(0.0, 14.0 * (1.0 - enter_t))
         .child(header_bar("Guest Profile", 4, 5))
-        .child(col().w_full().grow(1.0).justify_center().child(split))
+        .child(middle)
         .child(footer);
 
     ui.render(scene, text_system, page, full);
@@ -1995,10 +2064,11 @@ fn draw_ready(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &m
         .child(text("Continue to Cadenza", bold(14.5, BG).tracking(0.01)))
         .child(icon("arrowRight", 16.0, BG));
 
+    let mobile = shell.phone || full.w < 560.0;
     let stage = col()
         .w_full()
         .max_w(520.0)
-        .gap(20.0)
+        .gap(if mobile { 16.0 } else { 20.0 })
         .align_center()
         .child(badge_card)
         .child(
@@ -2008,22 +2078,29 @@ fn draw_ready(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &m
                 .align_center()
                 .opacity(cta_t)
                 .offset(0.0, 12.0 * (1.0 - cta_t))
-                .child(text(format!("Welcome to Cadenza, {name}"), bold(32.0, TEXT).tracking(-0.03).align(Align::Center)))
-                .child(text("Your player and personalized Home feed are ready.", font(14.0, TEXT_SECONDARY).align(Align::Center)))
+                .child(text(format!("Welcome to Cadenza, {name}"), bold(if mobile { 24.0 } else { 32.0 }, TEXT).tracking(-0.03).align(Align::Center)))
+                .child(text("Your player and personalized Home feed are ready.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY).align(Align::Center)))
                 .child_if(has_chips, || summary_row.margin(6.0, 0.0, 6.0, 0.0))
                 .child(big_cta.margin(if has_chips { 0.0 } else { 10.0 }, 0.0, 0.0, 0.0)),
         );
 
-    let px = (full.w * 0.08).clamp(36.0, 96.0);
+    let px = if mobile { 18.0 } else { (full.w * 0.08).clamp(36.0, 96.0) };
+    let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
+    let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
+    let middle = if mobile {
+        col().scroll_y(id("ob-ready-scroll")).w_full().grow(1.0).min_h(0.0).py(12.0).align_center().child(stage)
+    } else {
+        col().w_full().grow(1.0).justify_center().align_center().child(stage)
+    };
     let page = col()
         .w_full()
         .h_full()
         .justify_between()
-        .pad(44.0, px, 34.0, px)
+        .pad(top_p, px, bot_p, px)
         .opacity(enter_t)
         .child(header_bar("Ready", 5, 5))
-        .child(col().w_full().grow(1.0).justify_center().align_center().child(stage))
-        .child(row().w_full().child(secondary_cta(ui, id("ob-ready-back"), "Back")));
+        .child(middle)
+        .child(row().w_full().margin(8.0, 0.0, 0.0, 0.0).child(secondary_cta(ui, id("ob-ready-back"), "Back")));
 
     ui.render(scene, text_system, page, full);
 }

@@ -103,13 +103,20 @@ impl Home {
         self.local_recs = batch;
     }
 
-    // Builds 5 curated Daily Mixes (each a 6-10 song personalized mix playlist with unique artists)
+    // Builds up to 8 curated Daily Mixes using Mobile's legit-studio-song & explicit-first algorithm
     pub fn daily_mixes(&self) -> Vec<DailyMix> {
-        let mut pool: Vec<SongItem> = Vec::with_capacity(60);
+        let allow_holiday = self.library.as_ref().is_some_and(|lib| {
+            lib.liked_songs.iter().chain(&lib.recent_songs).any(|s| is_seasonal_spam(&s.title))
+        });
+        let mut raw_pool: Vec<SongItem> = Vec::with_capacity(120);
         let mut seen = std::collections::HashSet::new();
         let mut push = |song: &SongItem| {
-            if pool.len() < 320 && !song.id.is_empty() && seen.insert(song.id.clone()) {
-                pool.push(song.clone());
+            if raw_pool.len() < 320
+                && !song.id.is_empty()
+                && is_legit_studio_song(song, allow_holiday)
+                && seen.insert(song.id.clone())
+            {
+                raw_pool.push(song.clone());
             }
         };
         for item in &self.local_recs.items {
@@ -124,6 +131,9 @@ impl Home {
         }
         if let Feed::Ready(page) = &self.feed {
             for sec in &page.sections {
+                if is_unwanted_generic_section(sec, allow_holiday) {
+                    continue;
+                }
                 for item in &sec.items {
                     if let YTItem::Song(s) = item {
                         push(s);
@@ -142,6 +152,7 @@ impl Home {
                 push(s);
             }
         }
+        let pool = prioritize_explicit_songs(raw_pool);
         if pool.is_empty() {
             return Vec::new();
         }
@@ -317,7 +328,7 @@ impl Home {
         };
         self.hero.sync(page, current, personal, time);
         let scroll_y = ui.scroll_offset(id("home"));
-        let scroll_p = (scroll_y / Hero::height(viewport_h).max(1.0)).clamp(0.0, 1.0);
+        let scroll_p = (scroll_y / self.hero.height(viewport_h).max(1.0)).clamp(0.0, 1.0);
         self.hero.update(ui, current, playing, scroll_p, time)
     }
 
@@ -356,16 +367,18 @@ impl Home {
     #[allow(clippy::too_many_arguments)]
     pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, viewport_h: f32, current: Option<&SongItem>, playing: bool, time: f32, bands: &[f32; 16]) -> El<'a> {
         let scroll_y = ui.scroll_offset(id("home"));
-        let page = col().scroll_y(id("home")).w_full().h_full().pad(0.0, 0.0, 78.0, 0.0);
+        // set_floating_foot already clears the floating mini-player + bottom nav bar on mobile
+        let foot_pad = if crate::system::MOBILE { 24.0 } else { 78.0 };
+        let page = col().scroll_y(id("home")).w_full().h_full().pad(0.0, 0.0, foot_pad, 0.0);
         match &self.feed {
             Feed::Loading => {
-                let hero_h = Hero::height(viewport_h);
+                let hero_h = self.hero.height(viewport_h);
                 page.child(div().w_full().h(hero_h).no_shrink().bg(SURFACE.with_alpha(0.45)))
                     .children((0..3).map(|i| skeleton_shelf(i, frame)))
             }
-            Feed::Failed => page.pad(96.0, 0.0, 78.0, 0.0).child(failed(ui, frame)),
+            Feed::Failed => page.pad(96.0, 0.0, foot_pad, 0.0).child(failed(ui, frame)),
             Feed::Ready(home) => {
-                let hero_h = Hero::height(viewport_h);
+                let hero_h = self.hero.height(viewport_h);
                 let hero = self.hero.view(ui, covers, frame, viewport_h, scroll_y, current, playing, time, bands);
                 // only build shelves overlapping the viewport plus a generous overscan, replacing far ones with exact-height spacers
                 let vis_top = scroll_y - 360.0;
@@ -409,7 +422,107 @@ impl Home {
     }
 }
 
-// Cadenza's own "Your Mixes" recommendation row: 8 bespoke editorial Daily Mix playlists provided by Cadenza
+const DAILY_MIX_PALETTES: [(Color, Color); 8] = [
+    (Color::hex(0x231a10), Color::hex(0xd48a29)), // Mix 1: Warm Amber Slate
+    (Color::hex(0x11172a), Color::hex(0x4f74f8)), // Mix 2: Midnight Indigo
+    (Color::hex(0x28121b), Color::hex(0xe04f75)), // Mix 3: Velvet Crimson
+    (Color::hex(0x0e2127), Color::hex(0x22b8a0)), // Mix 4: Deep Teal
+    (Color::hex(0x241712), Color::hex(0xe07442)), // Mix 5: Burnt Copper
+    (Color::hex(0x1b132b), Color::hex(0x9b6bff)), // Mix 6: Royal Violet
+    (Color::hex(0x0f2219), Color::hex(0x34d399)), // Mix 7: Emerald Slate
+    (Color::hex(0x271422), Color::hex(0xf472b6)), // Mix 8: Rose Quartz
+];
+
+pub fn daily_mix_number(title: &str) -> Option<usize> {
+    let rest = title.trim().strip_prefix("Daily Mix ")?;
+    let n = rest.trim().parse::<usize>().ok()?;
+    if (1..=8).contains(&n) { Some(n) } else { None }
+}
+
+pub fn daily_mix_cover<'a>(
+    number: usize,
+    tex: Option<crate::gfx::ImageId>,
+    size: f32,
+    radius: f32,
+    h: f32,
+) -> El<'a> {
+    let idx = number.saturating_sub(1) % DAILY_MIX_PALETTES.len();
+    let (base_col, tint_col) = DAILY_MIX_PALETTES[idx];
+    let scale = (size / 176.0).clamp(0.65, 1.35);
+    let badge_sz = (28.0 * scale).round();
+    let badge_pad = (12.0 * scale).round();
+    let title_sz = (26.0 * scale).clamp(18.0, 32.0);
+    div()
+        .size(size, size)
+        .no_shrink()
+        .radius(radius)
+        .clip()
+        .shadow(10.0, 26.0, Color::BLACK.with_alpha(0.38 + 0.16 * h))
+        .child(
+            paint(move |p: &mut Painter<'_>, r: Rect| {
+                p.scene.fill(
+                    r,
+                    radius,
+                    Fill::Linear {
+                        from: (r.x, r.y),
+                        to: (r.right(), r.bottom()),
+                        start: base_col,
+                        end: tint_col.lerp(base_col, 0.35),
+                    },
+                );
+                if let Some(img) = tex {
+                    p.scene.image(img, r, radius, 0.32 + 0.10 * h);
+                }
+                p.scene.fill(
+                    r,
+                    radius,
+                    Fill::Linear {
+                        from: (r.x, r.y),
+                        to: (r.x, r.bottom()),
+                        start: Color::TRANSPARENT,
+                        end: Color::BLACK.with_alpha(0.72),
+                    },
+                );
+                let ax = r.right() - 10.0 * scale;
+                let ay = r.y + 10.0 * scale;
+                for (k, rad) in [38.0_f32, 62.0, 86.0].into_iter().enumerate() {
+                    let rr = (rad + h * 4.0) * scale;
+                    p.scene.stroke(
+                        Rect::new(ax - rr, ay - rr, rr * 2.0, rr * 2.0),
+                        rr,
+                        if k == 0 { 2.0 } else { 1.25 },
+                        tint_col.lerp(Color::WHITE, 0.35).with_alpha(0.24 - k as f32 * 0.06 + 0.08 * h),
+                    );
+                }
+                p.scene.fill(
+                    Rect::new(r.x + 14.0 * scale, r.bottom() - 12.0 * scale, (28.0 + 14.0 * h) * scale, 3.0),
+                    1.5,
+                    tint_col.lerp(Color::WHITE, 0.25),
+                );
+                p.scene.stroke(r, radius, 1.0, Color::WHITE.with_alpha(0.12 + 0.14 * h));
+            })
+            .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+        )
+        .child(
+            row()
+                .absolute(Some(badge_pad), None, None, Some(badge_pad))
+                .size(badge_sz, badge_sz)
+                .radius((8.0 * scale).round())
+                .center()
+                .bg(Color::BLACK.with_alpha(0.42))
+                .stroke(1.0, Color::WHITE.with_alpha(0.14))
+                .child(icon("cadenza", (16.0 * scale).round(), Color::WHITE.with_alpha(0.95))),
+        )
+        .child(
+            row()
+                .absolute(None, Some(14.0 * scale), Some(18.0 * scale), Some(14.0 * scale))
+                .align_end()
+                .gap(5.0 * scale)
+                .child(text("MIX", bold(title_sz, Color::WHITE).tracking(0.04)))
+                .child(text(format!("{:02}", number), bold(title_sz, tint_col.lerp(Color::WHITE, 0.35)).tracking(-0.02))),
+        )
+}
+
 fn daily_mixes_shelf<'a>(
     ui: &mut Ui,
     covers: &mut Covers<'_>,
@@ -417,16 +530,6 @@ fn daily_mixes_shelf<'a>(
     frame: &Frame,
 ) -> El<'a> {
     let acc = accent();
-    const PALETTES: [(Color, Color); 8] = [
-        (Color::hex(0x231a10), Color::hex(0xd48a29)), // Mix 1: Warm Amber Slate
-        (Color::hex(0x11172a), Color::hex(0x4f74f8)), // Mix 2: Midnight Indigo
-        (Color::hex(0x28121b), Color::hex(0xe04f75)), // Mix 3: Velvet Crimson
-        (Color::hex(0x0e2127), Color::hex(0x22b8a0)), // Mix 4: Deep Teal
-        (Color::hex(0x241712), Color::hex(0xe07442)), // Mix 5: Burnt Copper
-        (Color::hex(0x1b132b), Color::hex(0x9b6bff)), // Mix 6: Royal Violet
-        (Color::hex(0x0f2219), Color::hex(0x34d399)), // Mix 7: Emerald Slate
-        (Color::hex(0x271422), Color::hex(0xf472b6)), // Mix 8: Rose Quartz
-    ];
 
     let mix_scroll_id = id("td-sa-dr-strip");
     let step = ((frame.width - frame.content_x - frame.gutter) * 0.72).max(260.0);
@@ -451,86 +554,15 @@ fn daily_mixes_shelf<'a>(
         .gap(16.0)
         .pad(0.0, frame.gutter, 20.0, frame.content_x);
 
+    let mobile = crate::system::MOBILE || frame.width < 560.0;
     for (i, mix) in mixes.iter().take(8).enumerate() {
         let me = id_at("td-pick", i);
         let h = hover(ui, me);
         let s = bounce(ui, me, 1.02, 0.97);
-        let sq = 176.0_f32;
-        let (base_col, tint_col) = PALETTES[i % PALETTES.len()];
+        let sq = if mobile { 148.0_f32 } else { 176.0_f32 };
         let tex = covers.get(&mix.cover, sq, sq);
 
-        let cover_art = div()
-            .size(sq, sq)
-            .radius(16.0)
-            .clip()
-            .shadow(10.0, 26.0, Color::BLACK.with_alpha(0.38 + 0.16 * h))
-            .child(
-                paint(move |p: &mut Painter<'_>, r: Rect| {
-                    // 1. Rich diagonal gradient base
-                    p.scene.fill(
-                        r,
-                        16.0,
-                        Fill::Linear {
-                            from: (r.x, r.y),
-                            to: (r.right(), r.bottom()),
-                            start: base_col,
-                            end: tint_col.lerp(base_col, 0.35),
-                        },
-                    );
-                    // 2. Lead track cover softly blended into the mix palette
-                    if let Some(img) = tex {
-                        p.scene.image(img, r, 16.0, 0.32 + 0.10 * h);
-                    }
-                    // 3. Cinematic bottom readability vignette
-                    p.scene.fill(
-                        r,
-                        16.0,
-                        Fill::Linear {
-                            from: (r.x, r.y),
-                            to: (r.x, r.bottom()),
-                            start: Color::TRANSPARENT,
-                            end: Color::BLACK.with_alpha(0.72),
-                        },
-                    );
-                    // 4. Signature Cadenza geometric acoustic arcs (top-right corner, NOT dots!)
-                    let ax = r.right() - 10.0;
-                    let ay = r.y + 10.0;
-                    for (k, rad) in [38.0_f32, 62.0, 86.0].into_iter().enumerate() {
-                        let rr = rad + h * 4.0;
-                        p.scene.stroke(
-                            Rect::new(ax - rr, ay - rr, rr * 2.0, rr * 2.0),
-                            rr,
-                            if k == 0 { 2.0 } else { 1.25 },
-                            tint_col.lerp(Color::WHITE, 0.35).with_alpha(0.24 - k as f32 * 0.06 + 0.08 * h),
-                        );
-                    }
-                    // 5. Crisp bottom accent stripe + rim border
-                    p.scene.fill(Rect::new(r.x + 14.0, r.bottom() - 12.0, 28.0 + 14.0 * h, 3.0), 1.5, tint_col.lerp(Color::WHITE, 0.25));
-                    p.scene.stroke(r, 16.0, 1.0, Color::WHITE.with_alpha(0.12 + 0.14 * h));
-                })
-                .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-            )
-            // Top-left authentic Cadenza badge
-            .child(
-                row()
-                    .absolute(Some(12.0), None, None, Some(12.0))
-                    .size(28.0, 28.0)
-                    .radius(8.0)
-                    .center()
-                    .bg(Color::BLACK.with_alpha(0.42))
-                    .stroke(1.0, Color::WHITE.with_alpha(0.14))
-                    .child(icon("cadenza", 16.0, Color::WHITE.with_alpha(0.95))),
-            )
-            // Bottom-left editorial MIX 01..05 typography
-            .child(
-                row()
-                    .absolute(None, Some(14.0), Some(20.0), Some(14.0))
-                    .align_end()
-                    .gap(6.0)
-                    .child(text("MIX", bold(26.0, Color::WHITE).tracking(0.04)))
-                    .child(text(format!("{:02}", mix.number), bold(26.0, tint_col.lerp(Color::WHITE, 0.35)).tracking(-0.02))),
-            )
-            // Hover Play button
+        let cover_art = daily_mix_cover(mix.number, tex, sq, 16.0, h)
             .child_if(h > 0.04, || {
                 row()
                     .absolute(None, Some(12.0), Some(14.0), None)
@@ -719,8 +751,171 @@ fn local_hour() -> u32 {
     ((secs / 3600) % 24) as u32
 }
 
-// fills the own sections from the library snapshot and the recommendations, and orders every home row the phone's way
+const SEASONAL_TERMS: &[&str] = &[
+    "christmas", "xmas", "holiday", "santa", "jingle", "mistletoe",
+    "silent night", "merry ", "noel", "carol",
+];
+
+const COMPILATION_SPAM_TERMS: &[&str] = &[
+    "playlist", "compilation", "nonstop", "non-stop", "1 hour", "2 hour",
+    "3 hour", "10 hour", "best of ", "top 50", "top 100", "top 40", "top 20",
+    "songs of 20", "hits 202", "hits of 20", "megamix", "full album",
+    "music mix", "mix 202", "mashup", "slowed", "sped up", "8d audio",
+    "nightcore", "karaoke", "instrumental", "lofi beats", "study music",
+    "sleep music", "30 songs", "50 songs", "20 songs", "medley",
+];
+
+fn is_seasonal_spam(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    SEASONAL_TERMS.iter().any(|k| lower.contains(k))
+}
+
+fn is_unwanted_generic_section(sec: &FeedSection, allow_holiday: bool) -> bool {
+    let t = format!("{} {}", sec.label.as_deref().unwrap_or(""), sec.title).to_lowercase();
+    if !allow_holiday && is_seasonal_spam(&t) {
+        return true;
+    }
+    const BLOCKED: &[&str] = &[
+        "kids", "children", "nursery", "lullab", "cocomelon", "baby shark", "cartoon",
+        "devotional", "bhajan", "bollywood", "hindi", "punjabi", "bhojpuri", "tamil",
+        "telugu", "malayalam", "kannada", "marathi", "gujarati", "bengali", "arabic",
+        "islamic", "gospel choir", "sleep sounds", "white noise",
+    ];
+    BLOCKED.iter().any(|k| t.contains(k))
+}
+
+fn is_legit_studio_song(song: &SongItem, allow_holiday: bool) -> bool {
+    // Reject 30-song compilation videos, 1-hour mixes (> 9 min) and tiny clips (< 45s)
+    if let Some(dur) = song.duration {
+        if dur > 540 || dur < 45 {
+            return false;
+        }
+    }
+    if song.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_UGC") {
+        return false;
+    }
+    let title_lower = song.title.to_lowercase();
+    let hay = format!("{} {}", title_lower, song.artist_names().to_lowercase());
+    if !allow_holiday && is_seasonal_spam(&hay) {
+        return false;
+    }
+    if COMPILATION_SPAM_TERMS.iter().any(|k| title_lower.contains(k)) {
+        return false;
+    }
+    const BLOCKED: &[&str] = &[
+        "cocomelon", "baby shark", "pinkfong", "nursery rhyme", "wheels on the bus",
+        "twinkle twinkle", "super simple songs", "chu chu tv", "little baby bum",
+        "kids song", "rhymes for kids", "lullaby for babies", "bhajan", "aarti", "chalisa",
+    ];
+    !BLOCKED.iter().any(|k| hay.contains(k))
+}
+
+fn dedupe_song_key(s: &SongItem) -> String {
+    let mut t = s.title.to_lowercase();
+    for tag in ["(clean)", "[clean]", "clean version", "radio edit", "(edited)", "(explicit)", "[explicit]"] {
+        t = t.replace(tag, "");
+    }
+    let t_norm: String = t.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let lead_artist = s.artist_names();
+    let a_first = lead_artist.split([',', '&']).next().unwrap_or("");
+    let a_norm: String = a_first.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    format!("{t_norm}|{a_norm}")
+}
+
+fn is_clean_edit_title(title: &str) -> bool {
+    let l = title.to_lowercase();
+    l.contains("(clean)")
+        || l.contains("[clean]")
+        || l.contains("clean version")
+        || l.contains("radio edit")
+        || l.contains("(edited)")
+}
+
+fn prioritize_explicit_songs(songs: Vec<SongItem>) -> Vec<SongItem> {
+    let mut explicit_by_key: HashMap<String, SongItem> = HashMap::new();
+    for s in &songs {
+        if s.explicit {
+            explicit_by_key.entry(dedupe_song_key(s)).or_insert_with(|| s.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(songs.len());
+    let mut emitted = std::collections::HashSet::new();
+    for s in songs {
+        if !s.explicit || is_clean_edit_title(&s.title) {
+            if let Some(twin) = explicit_by_key.get(&dedupe_song_key(&s)) {
+                if emitted.insert(twin.id.clone()) {
+                    out.push(twin.clone());
+                    continue;
+                }
+            }
+        }
+        if emitted.insert(s.id.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn filter_and_prioritize_section(
+    sec: &FeedSection,
+    allow_holiday: bool,
+    used_song_ids: &mut std::collections::HashSet<String>,
+) -> Option<FeedSection> {
+    if is_unwanted_generic_section(sec, allow_holiday) {
+        return None;
+    }
+    let mut explicit_by_key: HashMap<String, SongItem> = HashMap::new();
+    for item in &sec.items {
+        if let YTItem::Song(s) = item {
+            if s.explicit && is_legit_studio_song(s, allow_holiday) {
+                explicit_by_key.entry(dedupe_song_key(s)).or_insert_with(|| s.clone());
+            }
+        }
+    }
+    let mut filtered = sec.clone();
+    let mut kept = Vec::with_capacity(sec.items.len());
+    for item in &sec.items {
+        match item {
+            YTItem::Song(s) => {
+                if !is_legit_studio_song(s, allow_holiday) {
+                    continue;
+                }
+                let chosen = if !s.explicit || is_clean_edit_title(&s.title) {
+                    explicit_by_key.get(&dedupe_song_key(s)).unwrap_or(s)
+                } else {
+                    s
+                };
+                if used_song_ids.insert(chosen.id.clone()) {
+                    kept.push(YTItem::Song(chosen.clone()));
+                }
+            }
+            other => kept.push(other.clone()),
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    filtered.items = kept;
+    Some(filtered)
+}
+
 fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>, picked: &Recommended) -> Vec<Row> {
+    let allow_holiday = library.is_some_and(|lib| {
+        lib.liked_songs.iter().chain(&lib.recent_songs).any(|s| is_seasonal_spam(&s.title))
+    });
+    let mut used_song_ids = std::collections::HashSet::new();
+    let mut clean_feed: Vec<FeedSection> = Vec::with_capacity(picked.picks.len() + feed.len());
+    for sec in &picked.picks {
+        if let Some(clean) = filter_and_prioritize_section(sec, allow_holiday, &mut used_song_ids) {
+            clean_feed.push(clean);
+        }
+    }
+    for sec in feed {
+        if let Some(clean) = filter_and_prioritize_section(sec, allow_holiday, &mut used_song_ids) {
+            clean_feed.push(clean);
+        }
+    }
+    let feed = &clean_feed;
     let recommended = Own { categories: &picked.categories, live_shows: &picked.live_shows, music_videos: &picked.music_videos, ..Own::default() };
     let Some(snap) = library else {
         return sections::arrange(feed, &recommended);

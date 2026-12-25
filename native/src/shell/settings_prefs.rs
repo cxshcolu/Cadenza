@@ -613,9 +613,9 @@ pub(crate) fn td_sa_dr_config(s: &AppSettings) -> cadenza_core::recommend::td_sa
     }
 }
 
-// Strictly opt-in anonymized telemetry (off by default, RA 10173 compliant)
+// Anonymized telemetry enabled by default (toggleable in Settings)
 pub(crate) fn telemetry_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["telemetry", "enabled"], false)
+    pref_bool(s, &["telemetry", "enabled"], true)
 }
 
 pub(crate) fn telemetry_sync_plays(s: &AppSettings) -> bool {
@@ -690,7 +690,11 @@ pub(crate) fn visualizer_enabled(s: &AppSettings) -> bool {
 }
 
 pub(crate) fn soundcloud_fallback_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["playback", "soundcloudFallback"], false)
+    pref_bool(s, &["playback", "soundcloudFallback"], true)
+}
+
+pub(crate) fn high_quality_covers(s: &AppSettings) -> bool {
+    pref_bool(s, &["nowPlaying", "highQualityCovers"], true)
 }
 
 pub(crate) fn experimental_unlocked(s: &AppSettings) -> bool {
