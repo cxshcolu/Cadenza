@@ -11,6 +11,10 @@
     <img src="https://img.shields.io/badge/platform-Windows-34d399?style=flat-square" alt="Platform: Windows"/>
   </p>
 
+  <br/>
+
+  <img src="native/assets/banner.jpg" width="100%" alt="Cadenza Desktop Banner"/>
+
 </div>
 
 ---
