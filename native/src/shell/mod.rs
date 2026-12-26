@@ -8,6 +8,7 @@ mod lyrics;
 mod lyrics_anim;
 mod lyrics_menu;
 mod mcp;
+mod mini_player;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mpris_bridge;
 mod now_playing_bar;
@@ -119,6 +120,7 @@ pub struct Shell {
     pub window_request: Option<WindowRequest>,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub mini_player: bool,
     // the window is covered or minimised, so nothing on screen needs moving pictures
     hidden: bool,
     // background restriction is active so decorative animations and decoders rest until the window is back
@@ -366,6 +368,7 @@ impl Shell {
             window_request: None,
             maximized: false,
             fullscreen: false,
+            mini_player: false,
             hidden: false,
             restricted: false,
             bg_media_pending: false,
@@ -1680,6 +1683,13 @@ impl Shell {
         self.player.set_meter_active(meter_for_lab || meter_for_fp || meter_for_home);
         self.tick_playback(time);
         self.tick_clock(time);
+        if self.mini_player {
+            mini_player::clicks(self, ui);
+            scene.background = BG;
+            mini_player::draw(self, ui, scene, text, m.width, m.height, time);
+            toast::draw(self, ui, scene, text, Rect::new(0.0, 0.0, m.width, m.height), 12.0, time);
+            return;
+        }
         self.handle_clicks(ui);
         if let Some(action) = alert::clicked(self, ui) {
             self.alert_action(action);
@@ -2181,6 +2191,10 @@ impl Shell {
         }
         if let Some(i) = (0..self.queue.len()).find(|i| ui.clicked(id_at("queue-row", *i))) {
             self.play_queued(i);
+        }
+        if ui.clicked(id("pill-mini")) {
+            self.mini_player = !self.mini_player;
+            self.window_request = Some(WindowRequest::MiniPlayer(self.mini_player));
         }
         if ui.clicked(id("pill-shuffle")) {
             self.set_shuffle(!self.shuffle);

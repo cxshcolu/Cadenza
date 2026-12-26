@@ -265,6 +265,8 @@ struct Running {
     edge: Option<ResizeDirection>,
     chrome_pressed: Option<(Instant, (f32, f32))>,
     close_requested: bool,
+    // saved main window geometry when switching to the always-on-top mini player
+    pre_mini_rect: Option<(winit::dpi::PhysicalPosition<i32>, winit::dpi::PhysicalSize<u32>, bool)>,
     #[cfg(any(target_os = "linux", windows))]
     tray: TrayWindow,
     // the finger on the glass on a touch screen, how fast a flicked list is still gliding, and whether the pointer goes once the finger's gone
@@ -449,7 +451,8 @@ impl ApplicationHandler for App {
                             ui::id("fp-fullscreen"),
                         ];
                         // top 40px drags even over full-window scrims or modal headers, except on actual chrome buttons
-                        (y < 40.0 && !r.ui.over_any_of(x, y, &top_chrome))
+                        (r.shell.mini_player && !r.ui.over_interactive_at(x, y))
+                            || (y < 40.0 && !r.ui.over_any_of(x, y, &top_chrome))
                             || (y < DRAG_STRIP && !r.ui.over_interactive_at(x, y))
                     });
                 let edge = r.edge.filter(|_| down && !fullscreen);
@@ -883,6 +886,7 @@ impl Running {
             edge: None,
             chrome_pressed: None,
             close_requested: false,
+            pre_mini_rect: None,
             #[cfg(any(target_os = "linux", windows))]
             tray: initial_tray,
             finger: None,
@@ -1343,7 +1347,60 @@ impl Running {
             }
             (shell::WindowRequest::ToggleFullscreen, Some(window)) => toggle_fullscreen(&window),
             (shell::WindowRequest::ExitFullscreen, Some(window)) => window.set_fullscreen(None),
+            (shell::WindowRequest::MiniPlayer(enable), Some(window)) => self.set_mini_player(&window, enable),
         }
+    }
+
+    fn set_mini_player(&mut self, window: &Window, enable: bool) {
+        use winit::window::WindowLevel;
+        if enable {
+            if self.pre_mini_rect.is_none() {
+                let was_max = window.is_maximized();
+                let pos = window.outer_position().unwrap_or(winit::dpi::PhysicalPosition::new(100, 100));
+                let sz = window.inner_size();
+                self.pre_mini_rect = Some((pos, sz, was_max));
+            }
+            if window.fullscreen().is_some() {
+                window.set_fullscreen(None);
+            }
+            if window.is_maximized() {
+                window.set_maximized(false);
+            }
+            window.set_min_inner_size(Some(LogicalSize::new(340.0f32, 92.0f32)));
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            let scale = window.scale_factor().max(0.5);
+            let mw = (420.0 * scale).round() as i32;
+            let mh = (104.0 * scale).round() as i32;
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(mw as u32, mh as u32));
+            #[cfg(target_os = "windows")]
+            if let Some(work) = windows_window_work_area(window).or_else(windows_cursor_work_area) {
+                if let Some(hwnd) = window_hwnd(window) {
+                    let pad = (20.0 * scale).round() as i32;
+                    let x = (work.right - mw - pad).max(work.left);
+                    let y = (work.bottom - mh - pad).max(work.top);
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, core::ptr::null_mut(), x, y, mw, mh, 0x0004);
+                    }
+                }
+            }
+        } else {
+            window.set_window_level(WindowLevel::Normal);
+            window.set_min_inner_size(Some(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT)));
+            if let Some((pos, sz, was_max)) = self.pre_mini_rect.take() {
+                let _ = window.request_inner_size(sz);
+                window.set_outer_position(pos);
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = window_hwnd(window) {
+                    unsafe {
+                        let _ = SetWindowPos(hwnd, core::ptr::null_mut(), pos.x, pos.y, sz.width as i32, sz.height as i32, 0x0004);
+                    }
+                }
+                if was_max {
+                    window.set_maximized(true);
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     // closing hides the window to the tray instead when that's turned on, true when it did

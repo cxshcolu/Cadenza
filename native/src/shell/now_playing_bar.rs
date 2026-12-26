@@ -100,6 +100,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child_opt(pill_like)
         .child_opt(vol_ctrl)
         .child(mode_button(ui, id("pill-output"), "swap", button, custom_out, out_open))
+        .child(mode_button(ui, id("pill-mini"), "winRestore", button, shell.mini_player, false))
         .child(mode_button(ui, id("pill-shuffle"), "shuffle", button, shell.shuffle, false))
         .child(mode_button(ui, id("pill-repeat"), "repeat", button, shell.repeat, false))
         .child(mode_button(ui, id("pill-queue"), "queue", button, false, pane_on(PaneTab::Queue)))

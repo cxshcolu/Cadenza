@@ -23,6 +23,7 @@ pub enum WindowRequest {
     ToggleMaximize,
     ToggleFullscreen,
     ExitFullscreen,
+    MiniPlayer(bool),
     Close,
     // quits even when closing only hides to the tray, for the tray's quit, profile switches and updates
     Quit,
