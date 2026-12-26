@@ -153,6 +153,8 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
     #[cfg(any(target_os = "linux", windows))]
     SearchEntry { title: "When closing Cadenza", keywords: "tray close background minimize quit exit indicator", cat: Category::Behavior, sub: None },
+    #[cfg(windows)]
+    SearchEntry { title: "Start with Windows", keywords: "startup boot login launch windows autostart", cat: Category::Behavior, sub: None },
     #[cfg(any(target_os = "linux", windows))]
     SearchEntry { title: "Start Minimized", keywords: "startup minimized background tray launch hidden", cat: Category::Behavior, sub: None },
     #[cfg(target_os = "linux")]
@@ -593,6 +595,68 @@ pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn start_minimized_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "startMinimized"], false)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_startup_enabled() -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let sub: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = OsStr::new("Cadenza").encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return false;
+        }
+        let exists = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_windows_startup(enable: bool) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        REG_SZ,
+    };
+
+    let sub: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = OsStr::new("Cadenza").encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), &mut hkey).is_err() {
+            return false;
+        }
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let val_str = format!("\"{}\"", exe.to_string_lossy());
+                let wide: Vec<u16> = OsStr::new(&val_str).encode_wide().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            RegDeleteValueW(hkey, PCWSTR(name.as_ptr())).is_ok()
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
 }
 
 #[cfg(target_os = "linux")]

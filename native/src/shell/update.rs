@@ -114,6 +114,17 @@ impl Shell {
 
     // downloads the update, then puts it in place and restarts into it
     pub(crate) fn install_update(&mut self) {
+        // On Windows, if CadenzaSetup.exe lives in %APPDATA%\Cadenza, hand off to it for a 1-click guided update
+        #[cfg(windows)]
+        if self.update.ready.is_none() && self.update.progress.is_none() && self.update.available.is_some() {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let setup = std::path::PathBuf::from(appdata).join("Cadenza").join("CadenzaSetup.exe");
+                if setup.exists() && std::process::Command::new(&setup).arg("--update").spawn().is_ok() {
+                    self.window_request = Some(super::WindowRequest::Quit);
+                    return;
+                }
+            }
+        }
         if let Some(prepared) = self.update.ready.take() {
             match cadenza_core::updater::install(&prepared) {
                 Ok(()) => self.window_request = Some(super::WindowRequest::Quit),

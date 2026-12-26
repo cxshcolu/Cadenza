@@ -90,7 +90,14 @@ pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Res
             let tag = r.get("tag_name").and_then(Value::as_str)?;
             let version = tag.trim_start_matches(['v', 'V']).to_string();
             let assets: Vec<&Value> = r.get("assets").and_then(Value::as_array).into_iter().flatten().collect();
-            let named = |word: &str| assets.iter().copied().find(|a| a.get("name").and_then(Value::as_str).is_some_and(|n| n.contains(word)));
+            let named = |word: &str| {
+                assets.iter().copied().find(|a| {
+                    a.get("name").and_then(Value::as_str).is_some_and(|n| {
+                        let lower = n.to_lowercase();
+                        !lower.contains("setup") && !lower.contains("installer") && lower.contains(word)
+                    })
+                })
+            };
             let asset = words.iter().find_map(|w| named(w));
             Some(Release {
                 version,

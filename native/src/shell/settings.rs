@@ -3000,7 +3000,29 @@ fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>
         *dirty = true;
     }
 
-    let group = group.child(row_divider()).child(close_row).child(row_divider()).child(r_start_min);
+    let group = group.child(row_divider()).child(close_row);
+    #[cfg(windows)]
+    let group = {
+        let win_startup = crate::shell::settings_prefs::windows_startup_enabled();
+        let (r_startup, f_startup) = toggle_row_inner(
+            ui,
+            id("bh-win-startup"),
+            Some("play"),
+            "Start with Windows",
+            Some(("Launch Cadenza automatically when you sign in to Windows.", TEXT_SECONDARY)),
+            win_startup,
+        );
+        if f_startup {
+            let next = !win_startup;
+            if crate::shell::settings_prefs::set_windows_startup(next) {
+                set_pref(&mut shell.settings, &["behavior", "startWithWindows"], json!(next));
+                *dirty = true;
+            }
+        }
+        group.child(row_divider()).child(r_startup)
+    };
+
+    let group = group.child(row_divider()).child(r_start_min);
     #[cfg(windows)]
     {
         return group;
