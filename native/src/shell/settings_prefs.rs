@@ -151,8 +151,10 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Language", keywords: "language korean english 한국어 언어", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Background restriction", keywords: "background ram memory battery sleep light low power", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
-    #[cfg(target_os = "linux")]
-    SearchEntry { title: "Keep playing in tray when closed", keywords: "tray close background minimize indicator", cat: Category::Behavior, sub: None },
+    #[cfg(any(target_os = "linux", windows))]
+    SearchEntry { title: "When closing Cadenza", keywords: "tray close background minimize quit exit indicator", cat: Category::Behavior, sub: None },
+    #[cfg(any(target_os = "linux", windows))]
+    SearchEntry { title: "Start Minimized", keywords: "startup minimized background tray launch hidden", cat: Category::Behavior, sub: None },
     #[cfg(target_os = "linux")]
     SearchEntry { title: "Show playback buttons in top bar", keywords: "tray panel gnome top bar pill buttons controls", cat: Category::Behavior, sub: None },
     //some olaceholder for corner sadius
@@ -586,6 +588,11 @@ pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "closeToTray"], true)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn start_minimized_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "startMinimized"], false)
 }
 
 #[cfg(target_os = "linux")]

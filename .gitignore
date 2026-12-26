@@ -4,6 +4,7 @@ target/
 
 # Packaged release installers & binaries
 dist/
+installer/
 release/
 releases/
 *.exe
@@ -12,6 +13,7 @@ releases/
 *.AppImage
 *.deb
 *.rpm
+*.mp4
 
 # Secrets, credentials, and local Cargo environment config
 .cargo/config.toml

@@ -2148,6 +2148,15 @@ impl Shell {
         if ui.clicked(id("corner-toggle")) {
             self.sidebar_open = !self.sidebar_open;
         }
+        if ui.clicked(id("rail-discord")) {
+            let url = "https://discord.gg/dWdNNYcFbX";
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(url).spawn();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        }
         if ui.clicked(id("rail-settings")) {
             self.open_settings(None, None);
         }

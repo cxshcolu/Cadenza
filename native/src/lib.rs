@@ -132,6 +132,8 @@ pub fn run_mcp_bridge() -> Result<(), String> {
 }
 
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    set_windows_app_id();
     tune_allocator();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mcp") {
@@ -821,17 +823,30 @@ impl Running {
             shell
         };
         #[cfg(target_os = "windows")]
-        let shell = {
+        let mut shell = {
             let mut shell = shell;
             shell.start_smtc(window_hwnd(&window));
             shell
         };
-        // Reveal after centering and GPU setup so the first frame opens cleanly in the middle of the screen
         #[cfg(target_os = "windows")]
-        {
+        let start_in_tray = shell.should_start_minimized();
+        #[cfg(target_os = "windows")]
+        if start_in_tray {
+            shell.set_tray_window_visible(false);
+        } else {
+            // Reveal after centering and GPU setup so the first frame opens cleanly in the middle of the screen
             window.set_visible(true);
             window.focus_window();
         }
+        #[cfg(any(target_os = "linux", windows))]
+        let initial_tray = {
+            let mut t = TrayWindow::default();
+            #[cfg(target_os = "windows")]
+            {
+                t.hidden = start_in_tray;
+            }
+            t
+        };
         Ok(Self {
             window: Some(window),
             surface: Some(surface),
@@ -849,7 +864,12 @@ impl Running {
             os_occluded: false,
             surface_occluded: false,
             minimized: false,
-            focused: true,
+            focused: {
+                #[cfg(target_os = "windows")]
+                { !start_in_tray }
+                #[cfg(not(target_os = "windows"))]
+                { true }
+            },
             unfocused_since: None,
             bg_trimmed: false,
             unfocused_trimmed: false,
@@ -864,7 +884,7 @@ impl Running {
             chrome_pressed: None,
             close_requested: false,
             #[cfg(any(target_os = "linux", windows))]
-            tray: TrayWindow::default(),
+            tray: initial_tray,
             finger: None,
             fling: None,
             lift_pointer: false,
@@ -1663,6 +1683,18 @@ fn center_window_on_monitor(window: &Window, event_loop: &ActiveEventLoop) {
 
 // asks windows to trim unused working set pages while minimised or unfocused
 #[cfg(target_os = "windows")]
+fn set_windows_app_id() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+    let id: Vec<u16> = "com.cadenza.desktop\0".encode_utf16().collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn os_trim_memory() {
     #[link(name = "kernel32")]
     extern "system" {
@@ -1747,7 +1779,7 @@ fn window_attributes() -> WindowAttributes {
     #[cfg(target_os = "windows")]
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attrs.with_undecorated_shadow(true)
+        attrs.with_undecorated_shadow(true).with_taskbar_icon(window_icon())
     };
     attrs
 }

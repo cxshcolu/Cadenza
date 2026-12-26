@@ -52,6 +52,10 @@ impl Shell {
         settings_prefs::close_to_tray_enabled(&self.settings) && self.tray.service.as_ref().is_some_and(TrayService::is_online)
     }
 
+    pub fn should_start_minimized(&self) -> bool {
+        settings_prefs::start_minimized_enabled(&self.settings) && self.tray.service.as_ref().is_some_and(TrayService::is_online)
+    }
+
     pub fn take_tray_activation_token(&mut self) -> Option<String> {
         self.tray.activation_token.take()
     }

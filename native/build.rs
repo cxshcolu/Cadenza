@@ -5,13 +5,36 @@ fn main() {
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
+        if let Some(sdk_dir) = find_windows_sdk_bin_dir() {
+            res.set_toolkit_path(&sdk_dir);
+        }
         res.set_icon("assets/app-icons/icon.ico");
         res.set("ProductName", "Cadenza");
         res.set("FileDescription", "Cadenza");
-        let _ = res.compile();
+        res.set("InternalName", "Cadenza");
+        res.set("OriginalFilename", "Cadenza.exe");
+        res.compile().expect("failed to compile Windows icon & version resources");
     }
     #[cfg(not(windows))]
     cross_icon();
+}
+
+#[cfg(windows)]
+fn find_windows_sdk_bin_dir() -> Option<String> {
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86") {
+        "x86"
+    } else {
+        "x64"
+    };
+    let root = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<_> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join(arch).join("rc.exe").exists())
+        .collect();
+    versions.sort();
+    versions.last().map(|p| p.join(arch).to_string_lossy().into_owned())
 }
 
 // built for windows from a mac or linux there's no rc.exe, so the icon goes in as a ready .res file the msvc linker reads itself

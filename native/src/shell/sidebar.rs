@@ -88,6 +88,20 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
         shell.open(opened, None);
     }
 
+    let dc_srv = id("rail-discord");
+    let dc_glow = hover(ui, dc_srv);
+    let dc_scale = bounce(ui, dc_srv, 1.08, 0.9);
+    let dc_color = Color::rgba(88.0 / 255.0, 101.0 / 255.0, 242.0 / 255.0, 1.0);
+    let discord_btn = row()
+        .id(dc_srv)
+        .size(42.0, 42.0)
+        .radius(11.0)
+        .center()
+        .no_shrink()
+        .bg(dc_color.with_alpha(0.14 * dc_glow))
+        .scale(dc_scale)
+        .child(icon("discord", 19.0, Color::WHITE.with_alpha(0.72).lerp(dc_color, dc_glow)));
+
     let gear = id("rail-settings");
     let gear_glow = hover(ui, gear);
     let gear_scale = bounce(ui, gear, 1.08, 0.9);
@@ -125,6 +139,7 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
     let footer = col()
         .align_center()
         .gap(7.0)
+        .child(discord_btn)
         .child(gear_btn)
         .child(row().id(profile).size(42.0, 42.0).radius(11.0).center().bg(Color::WHITE.with_alpha(0.09 * profile_glow)).child(profile_circle));
 

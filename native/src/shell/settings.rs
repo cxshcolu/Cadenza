@@ -2922,16 +2922,85 @@ fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .child(shortcuts_card)
 }
 
-// keep playing in the tray, and the gnome top bar buttons when gnome is the desktop
+// Desktop close action (Minimize to Tray vs Close Cadenza) and Start Minimized
 #[cfg(any(target_os = "linux", windows))]
 fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>) -> El<'a> {
     let close_to_tray = crate::shell::settings_prefs::close_to_tray_enabled(&shell.settings);
-    let (r_tray, f_tray) = toggle_row(ui, id("bh-tray"), Some("winMin"), "Keep playing in tray when closed", close_to_tray);
-    if f_tray {
-        set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(!close_to_tray));
+    let start_min = crate::shell::settings_prefs::start_minimized_enabled(&shell.settings);
+    let acc = crate::theme::accent();
+
+    let id_tray = id("bh-close-tray");
+    let id_exit = id("bh-close-exit");
+    if ui.clicked(id_tray) && !close_to_tray {
+        set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(true));
         *dirty = true;
     }
-    let group = group.child(row_divider()).child(r_tray);
+    if ui.clicked(id_exit) && close_to_tray {
+        set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(false));
+        *dirty = true;
+    }
+
+    let h_tray = hover(ui, id_tray);
+    let h_exit = hover(ui, id_exit);
+    let seg_btn = |btn_id, label: &'static str, active: bool, h: f32| {
+        row()
+            .id(btn_id)
+            .px(12.0)
+            .py(6.0)
+            .radius(8.0)
+            .center()
+            .bg(if active { acc } else { Color::WHITE.with_alpha(0.06 + 0.06 * h) })
+            .child(text(label, bold(12.0, if active { crate::theme::BG } else { TEXT })))
+    };
+
+    let close_row = row()
+        .w_full()
+        .min_h(56.0)
+        .px(16.0)
+        .py(11.0)
+        .gap(12.0)
+        .align_center()
+        .child(light_badge("winMin"))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("When closing Cadenza", bold(14.0, TEXT)))
+                .child(text(
+                    if close_to_tray {
+                        "Minimizes to the system tray and keeps playing."
+                    } else {
+                        "Exits Cadenza completely when you close the window."
+                    },
+                    font(11.5, TEXT_SECONDARY),
+                )),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .p(3.0)
+                .radius(10.0)
+                .bg(Color::WHITE.with_alpha(0.05))
+                .stroke(1.0, Color::WHITE.with_alpha(0.08))
+                .child(seg_btn(id_tray, "Minimize to Tray", close_to_tray, h_tray))
+                .child(seg_btn(id_exit, "Close Cadenza", !close_to_tray, h_exit)),
+        );
+
+    let (r_start_min, f_start_min) = toggle_row_inner(
+        ui,
+        id("bh-start-min"),
+        Some("clock"),
+        "Start Minimized",
+        Some(("Cadenza will start in the background without opening the main window.", TEXT_SECONDARY)),
+        start_min,
+    );
+    if f_start_min {
+        set_pref(&mut shell.settings, &["behavior", "startMinimized"], json!(!start_min));
+        *dirty = true;
+    }
+
+    let group = group.child(row_divider()).child(close_row).child(row_divider()).child(r_start_min);
     #[cfg(windows)]
     {
         return group;

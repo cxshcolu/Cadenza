@@ -77,11 +77,10 @@ impl Shell {
                     .unwrap_or(0);
                 let snoozed = !self.update.last_manual && unix_now_secs() < snooze_until;
                 if !snoozed {
-                    let notes: String = release.notes.lines().filter(|l| !l.trim().is_empty()).take(4).collect::<Vec<_>>().join("\n");
-                    let message = if notes.is_empty() {
+                    let message = if release.notes.trim().is_empty() {
                         format!("Cadenza {} is ready to install. You're currently on version {VERSION}.", release.version)
                     } else {
-                        notes
+                        release.notes.clone()
                     };
                     self.alert = Some(Alert::news(
                         format!("Cadenza {} is available", release.version),
