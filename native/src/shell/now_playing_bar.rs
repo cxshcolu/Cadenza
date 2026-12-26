@@ -92,11 +92,14 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .is_some()
         .then(|| super::player::like_heart_button(ui, id("pill-like"), liked, button, 9.0));
 
+    let custom_out = super::play_on::picked_output(shell).is_some();
+    let out_open = shell.sheet.is_open() && shell.sheet.anchor_is(id("pill-output"));
     let modes = row()
         .gap(3.0)
         .no_shrink()
         .child_opt(pill_like)
         .child_opt(vol_ctrl)
+        .child(mode_button(ui, id("pill-output"), "swap", button, custom_out, out_open))
         .child(mode_button(ui, id("pill-shuffle"), "shuffle", button, shell.shuffle, false))
         .child(mode_button(ui, id("pill-repeat"), "repeat", button, shell.repeat, false))
         .child(mode_button(ui, id("pill-queue"), "queue", button, false, pane_on(PaneTab::Queue)))

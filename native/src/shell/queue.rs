@@ -33,7 +33,10 @@ struct Placed(bool);
 
 // top is how far down the list starts, and bottom keeps the last rows clear of the corner buttons
 pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bottom: f32) -> El<'a> {
-    // the clear and cross clicks land before the rows are built, so the list shows the queue as it is now
+    // the clear, close, and cross clicks land before the rows are built, so the list shows the queue as it is now
+    if ui.clicked(id("fpq-close")) {
+        shell.queue_open = false;
+    }
     if ui.clicked(id("fpq-clear")) {
         shell.clear_history();
     }
@@ -63,12 +66,39 @@ pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bot
         }
     }
     let now_id = sub(list_id, 1);
-    let playing_badge = row()
-        .gap(5.0)
+    let close_id = id("fpq-close");
+    let close_lit = hover(ui, close_id);
+    let close_press = bounce(ui, close_id, 1.06, 0.92);
+    let close_btn = row()
+        .id(close_id)
+        .size(30.0, 30.0)
+        .radius(9.0)
+        .center()
+        .no_shrink()
+        .bg(Color::WHITE.with_alpha(0.10 * close_lit))
+        .scale(close_press)
+        .child(icon("close", 13.0, Color::WHITE.with_alpha(0.72 + 0.28 * close_lit)));
+    let now_head = row()
+        .w_full()
+        .justify_between()
         .align_center()
-        .child(div().size(6.0, 6.0).radius(3.0).bg(crate::theme::accent()))
-        .child(text(if shell.playing() { "Playing" } else { "Paused" }, bold(10.5, crate::theme::accent())));
-    list = list.child(div().id(now_id).child(heading("NOW PLAYING", Some(playing_badge))));
+        .h(36.0)
+        .margin(14.0, 0.0, 4.0, 2.0)
+        .child(
+            row()
+                .gap(10.0)
+                .align_center()
+                .child(text("NOW PLAYING", bold(11.0, Color::WHITE.with_alpha(0.55)).tracking(0.09)))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .align_center()
+                        .child(div().size(6.0, 6.0).radius(3.0).bg(crate::theme::accent()))
+                        .child(text(if shell.playing() { "Playing" } else { "Paused" }, bold(10.5, crate::theme::accent()))),
+                ),
+        )
+        .child(close_btn);
+    list = list.child(div().id(now_id).w_full().child(now_head));
     for item in now {
         list = list.child(song_row(shell, ui, scale, item, 1.0, true, None));
     }
@@ -103,6 +133,7 @@ fn place_on_now(ui: &mut Ui, open: bool, list: Id, now: Id) {
 
 fn heading<'a>(words: &'static str, side: Option<El<'a>>) -> El<'a> {
     row()
+        .w_full()
         .justify_between()
         .align_center()
         .h(36.0)

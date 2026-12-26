@@ -1,4 +1,4 @@
-// the device output page in the song menu, the volume, where the song plays, this computer or a paired phone it hands the song over to, and which speaker here
+    // the device output page in the song menu, the volume, where the song plays, this computer or a paired phone it hands the song over to, and which speaker here
 
 use super::settings_prefs::{pref_str, set_pref};
 use super::sheet::{head, TILE, TILE_LIT};
@@ -35,10 +35,11 @@ pub(super) fn picked_output(shell: &Shell) -> Option<String> {
 }
 
 // keeps the pick with the settings and moves the song onto that speaker straight away
-fn pick_output(shell: &mut Shell, id: Option<String>) {
+fn pick_output(shell: &mut Shell, id: Option<String>, label: &str) {
     set_pref(&mut shell.settings, &["playback", "outputDevice"], serde_json::json!(id.clone().unwrap_or_default()));
     shell.backend.update_settings(shell.settings.clone());
     shell.player.set_output(id);
+    shell.toast(format!("Audio output: {label}"));
 }
 
 // the paired devices this computer can play on, a tv only ever follows its own phone so it's left out
@@ -53,11 +54,11 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         return;
     }
     if ui.clicked(id("po-out-auto")) {
-        pick_output(shell, None);
+        pick_output(shell, None, "System Default");
         return;
     }
-    if let Some(choice) = shell.play_on.outputs.iter().enumerate().find(|(i, _)| ui.clicked(id_at("po-out", *i))).map(|(_, c)| c.id.clone()) {
-        pick_output(shell, Some(choice));
+    if let Some((cid, cname)) = shell.play_on.outputs.iter().enumerate().find(|(i, _)| ui.clicked(id_at("po-out", *i))).map(|(_, c)| (c.id.clone(), c.name.clone())) {
+        pick_output(shell, Some(cid), &cname);
         return;
     }
     let steering = shell.steered().map(|r| r.id.clone());
@@ -112,41 +113,41 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
         body.push(col().w_full().gap(10.0).pad(12.0, 14.0, 14.0, 14.0).radius(16.0).bg(TILE).child(text(owner, bold(13.5, TEXT))).child(volume::bar(shell, ui)));
     }
 
-    body.push(section("Play on"));
-    let here_detail = match (&steered, output) {
-        (Some(_), _) => "Tap to play here again".to_string(),
-        (None, Some(name)) => format!("{name} · Playing"),
-        (None, None) => "Playing".to_string(),
-    };
-    let mut list = col().w_full().radius(16.0).bg(TILE).clip();
-    list = list.child(place_row(ui, id("po-here"), "volume", here_name, here_detail, steered.is_none(), true));
-    for (i, device) in devices.iter().enumerate() {
-        let picked = steered.as_ref().is_some_and(|(sid, _, _)| *sid == device.id);
-        let detail = if picked {
-            "Playing there".to_string()
-        } else if device.live {
-            "Around, tap to play there".to_string()
-        } else {
-            "Not around right now".to_string()
-        };
-        let glyph = if device.kind == "desktop" { "link" } else { "phone" };
-        list = list.child(place_row(ui, id_at("po-device", i), glyph, device.name.clone(), detail, picked, device.live));
-    }
-    body.push(list);
-    if devices.is_empty() {
-        body.push(text("Pair a phone in Settings > Device integration to play on it from here.", font(12.0, MUTED)).px(4.0));
-    }
-    // which of this computer's speakers it plays on, only while it plays here itself
     let speakers = steered.is_none() && !shell.play_on.outputs.is_empty();
+    if !devices.is_empty() || steered.is_some() {
+        body.push(section("Play on"));
+        let here_detail = match (&steered, output) {
+            (Some(_), _) => "Tap to play here again".to_string(),
+            (None, Some(name)) => format!("{name} · Playing"),
+            (None, None) => "Playing".to_string(),
+        };
+        let mut list = col().w_full().radius(16.0).bg(TILE).clip();
+        list = list.child(place_row(ui, id("po-here"), "volume", here_name, here_detail, steered.is_none(), true));
+        for (i, device) in devices.iter().enumerate() {
+            let picked = steered.as_ref().is_some_and(|(sid, _, _)| *sid == device.id);
+            let detail = if picked {
+                "Playing there".to_string()
+            } else if device.live {
+                "Around, tap to play there".to_string()
+            } else {
+                "Not around right now".to_string()
+            };
+            let glyph = if device.kind == "desktop" { "link" } else { "phone" };
+            list = list.child(place_row(ui, id_at("po-device", i), glyph, device.name.clone(), detail, picked, device.live));
+        }
+        body.push(list);
+    }
+    // which of this computer's speakers / headphones it plays on
     if speakers {
-        body.push(section("Speakers"));
+        body.push(section("Output device"));
         body.push(speaker_list(shell, ui));
     }
 
     let volume_h = if steered.as_ref().is_some_and(|(_, _, says)| !says) { 0.0 } else { 108.0 };
+    let devices_h = if !devices.is_empty() || steered.is_some() { 34.0 + ROW_H * (devices.len() + 1) as f32 } else { 0.0 };
     let speakers_h = if speakers { 34.0 + ROW_H * (shell.play_on.outputs.len() + 1) as f32 } else { 0.0 };
     let body_gaps = body.len().saturating_sub(1) as f32 * 10.0;
-    let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + 34.0 + ROW_H * (devices.len() + 1) as f32 + if devices.is_empty() { 44.0 } else { 0.0 } + speakers_h + body_gaps;
+    let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + devices_h + speakers_h + body_gaps;
     (body, ph)
 }
 

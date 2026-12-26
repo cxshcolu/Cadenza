@@ -330,6 +330,12 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
             ui.render(scene, text_system, words, column);
         }
         if swap > 0.001 && yt_fade <= 0.001 {
+            if ui.clicked(id("fpq-scrim")) {
+                shell.queue_open = false;
+            }
+            if shell.queue_open {
+                ui.render(scene, text_system, div().id(id("fpq-scrim")).w_full().h_full(), Rect::new(0.0, 72.0, lyric_x, (h - 220.0).max(0.0)));
+            }
             let list = queue::view(shell, ui, s, h * 0.14, 150.0);
             ui.render(scene, text_system, col().w_full().h_full().opacity(swap).offset(0.0, 16.0 * (1.0 - swap)).child(list), column);
         }
@@ -342,6 +348,12 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         if swap > 0.001 {
             let lyric_x = w * LYRICS_FROM;
             let column = Rect::new(lyric_x, 0.0, (w - lyric_x - 20.0).max(200.0), h);
+            if ui.clicked(id("fpq-scrim")) {
+                shell.queue_open = false;
+            }
+            if shell.queue_open {
+                ui.render(scene, text_system, div().id(id("fpq-scrim")).w_full().h_full(), Rect::new(0.0, 72.0, lyric_x, (h - 150.0).max(0.0)));
+            }
             scene.fill(
                 Rect::new(lyric_x - 40.0, 0.0, w - (lyric_x - 40.0), h),
                 0.0,
@@ -638,109 +650,80 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
         let pad_x = (w * 0.04).clamp(28.0, 52.0);
         let title_size = (w * 0.021).clamp(19.0, 26.0);
         let acc = crate::theme::accent();
-        let glass = crate::theme::is_liquid_glass();
 
-        // left zone: squared-smooth video quality selector + CC captions popover button using user's preferred accent color
+        // left zone: frameless video quality selector + CC captions button
         let qual_id = id("fp-video-qual");
         let qual_lit = hover(ui, qual_id);
         let qual_press = bounce(ui, qual_id, 1.04, 0.94);
         let qual_open = shell.video_popover == VideoPopover::Quality;
         let shown_h = if shell.video_actual_height > 0 { shell.video_actual_height } else { shell.video_quality };
         let is_hd = shown_h >= 720;
-        let mut qual_btn = row()
+        let qual_btn = row()
             .id(qual_id)
-            .h(36.0)
-            .px(12.0)
-            .gap(6.0)
-            .radius(10.0)
+            .h(34.0)
+            .px(10.0)
+            .gap(5.0)
+            .radius(9.0)
             .align_center()
             .no_shrink()
-            .bg(if qual_open { acc.with_alpha(0.22) } else { Color::WHITE.with_alpha(if glass { 0.10 + 0.10 * qual_lit } else { 0.10 + 0.10 * qual_lit }) })
-            .stroke(1.0, if qual_open { acc.with_alpha(0.75) } else { Color::WHITE.with_alpha(if glass { 0.22 } else { 0.14 + 0.10 * qual_lit }) })
+            .bg(Color::WHITE.with_alpha(0.10 * qual_lit))
             .scale(qual_press)
-            .child(text(format!("{shown_h}p"), bold(12.0, Color::WHITE.with_alpha(0.94))))
+            .child(text(format!("{shown_h}p"), bold(12.5, if qual_open { acc } else { Color::WHITE.with_alpha(0.86 + 0.14 * qual_lit) })))
             .child_if(is_hd, || text("HD", bold(10.0, acc)));
-        if glass && !qual_open {
-            qual_btn = qual_btn.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
-        }
 
         let cc_id = id("fp-video-cc");
         let cc_lit = hover(ui, cc_id);
         let cc_press = bounce(ui, cc_id, 1.04, 0.94);
         let cc_on = shell.video_captions;
         let cc_open = shell.video_popover == VideoPopover::Captions;
-        let mut cc_btn = row()
+        let cc_btn = row()
             .id(cc_id)
-            .h(36.0)
-            .px(12.0)
-            .radius(10.0)
+            .h(34.0)
+            .px(10.0)
+            .radius(9.0)
             .center()
             .no_shrink()
-            .bg(if cc_on || cc_open { acc.with_alpha(0.22 + 0.12 * cc_lit) } else { Color::WHITE.with_alpha(0.10 + 0.10 * cc_lit) })
-            .stroke(1.0, if cc_on || cc_open { acc.with_alpha(0.75) } else { Color::WHITE.with_alpha(if glass { 0.22 } else { 0.14 }) })
+            .bg(Color::WHITE.with_alpha(0.10 * cc_lit))
             .scale(cc_press)
-            .child(text("CC", bold(12.0, if cc_on || cc_open { acc } else { Color::WHITE.with_alpha(0.84) })));
-        if glass && !(cc_on || cc_open) {
-            cc_btn = cc_btn.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
-        }
+            .child(text("CC", bold(12.5, if cc_on || cc_open { acc } else { Color::WHITE.with_alpha(0.76 + 0.24 * cc_lit) })));
 
         let left_zone = row()
             .absolute(Some(0.0), None, Some(0.0), Some(0.0))
-            .gap(8.0)
+            .gap(4.0)
             .align_center()
             .child(qual_btn)
             .child(cc_btn);
 
-        // right zone: same Cadenza frosted squared-smooth utility dock as the Audio Full Player (Volume | Speed & Vibe | Sound Lab | Lyrics | More | Queue)
+        // right zone: frameless utility icons (Volume | Speed & Vibe | Audio Lab | Lyrics | More | Queue)
         let speed_active = (super::settings_prefs::playback_speed(&shell.settings) - 1.0).abs() > 0.005;
         let lab_active = super::settings_prefs::build_eq_settings(&shell.settings).enabled
             || super::settings_prefs::build_fx_settings(&shell.settings).reverb.enabled;
         let tool_btn = |ui: &mut Ui, me: Id, name: &'static str, open_now: bool, dot: bool| {
             let lit = hover(ui, me);
-            let press = bounce(ui, me, 1.05, 0.93);
+            let press = bounce(ui, me, 1.06, 0.92);
             row()
                 .id(me)
                 .size(36.0, 36.0)
                 .radius(10.0)
                 .center()
                 .no_shrink()
-                .bg(if open_now { acc } else { Color::WHITE.with_alpha(0.06 + 0.10 * lit) })
+                .bg(Color::WHITE.with_alpha(0.10 * lit))
                 .scale(press)
-                .child(icon(name, 15.0, if open_now { crate::theme::BG } else { Color::WHITE.with_alpha(0.84 + 0.16 * lit) }))
+                .child(icon(name, 16.0, if open_now { acc } else { Color::WHITE.with_alpha(0.76 + 0.24 * lit) }))
                 .child_if(dot && !open_now, || {
                     div()
-                        .absolute(Some(5.0), Some(5.0), None, None)
-                        .size(5.0, 5.0)
-                        .radius(2.5)
+                        .absolute(Some(6.0), Some(6.0), None, None)
+                        .size(4.5, 4.5)
+                        .radius(2.25)
                         .bg(acc)
                 })
         };
         let speaker = shell.steered().is_none_or(|r| r.volume.is_some()).then(|| volume::horizontal_control(shell, ui, anim));
-        let dock_bg = if glass {
-            crate::theme::liquid_modal_tint()
-        } else {
-            Color::rgba(0.08, 0.10, 0.14, 0.78)
-        };
-        let dock_stroke = if glass {
-            crate::theme::liquid_rim()
-        } else {
-            Color::WHITE.with_alpha(0.11)
-        };
-        let mut dock_row = row()
-            .p(6.0)
-            .gap(5.0)
-            .radius(14.0)
-            .align_center()
-            .bg(dock_bg)
-            .stroke(1.0, dock_stroke)
-            .shadow(8.0, 24.0, Color::BLACK.with_alpha(0.45));
-        if glass {
-            dock_row = dock_row.glass(crate::theme::liquid_blur() * 0.85, crate::theme::liquid_sat());
-        }
+        let mut dock_row = row().gap(4.0).align_center();
         if let Some(sp) = speaker {
             dock_row = dock_row
                 .child(sp)
-                .child(div().w(1.0).h(20.0).margin(0.0, 3.0, 0.0, 3.0).bg(Color::WHITE.with_alpha(0.10)));
+                .child(div().w(1.0).h(18.0).margin(0.0, 4.0, 0.0, 4.0).bg(Color::WHITE.with_alpha(0.12)));
         }
         let lab_open = shell.settings_ui.open && shell.settings_ui.category == super::settings_prefs::Category::AudioLab;
         dock_row = dock_row
@@ -991,71 +974,37 @@ pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h:
     }
 }
 
-// squared-smooth button with a generous 42x42 hitbox and Vitro Liquid Glass / dark frosted backing
+// frameless top-left close & fullscreen buttons with soft contrast backing for readability over bright art
 fn top_disc<'a>(ui: &mut Ui, me: Id, glyph: &'static str, active: bool) -> El<'a> {
     let lit = hover(ui, me);
-    let press = bounce(ui, me, 1.05, 0.93);
-    let glass = crate::theme::is_liquid_glass();
-    let bg = if active {
-        Color::WHITE.with_alpha(0.94)
-    } else if glass {
-        crate::theme::liquid_tint().lerp(Color::WHITE, 0.08 * lit)
-    } else {
-        Color::rgba(0.06, 0.08, 0.12, 0.66 + 0.18 * lit)
-    };
-    let fg = if active { Color::BLACK } else { Color::WHITE.with_alpha(0.92 + 0.08 * lit) };
-    let border = if active {
-        Color::BLACK.with_alpha(0.18)
-    } else if glass {
-        crate::theme::liquid_rim()
-    } else {
-        Color::WHITE.with_alpha(0.18 + 0.18 * lit)
-    };
-    let mut inner = row()
+    let press = bounce(ui, me, 1.06, 0.92);
+    let acc = crate::theme::accent();
+    let fg = if active { acc } else { Color::WHITE.with_alpha(0.84 + 0.16 * lit) };
+    let contrast = paint(move |p: &mut Painter<'_>, r: Rect| {
+        p.scene.soft(r, r.w * 0.5, 16.0, Color::BLACK.with_alpha(0.28 + 0.12 * lit));
+    })
+    .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    let inner = row()
         .size(38.0, 38.0)
-        .radius(11.0)
+        .radius(19.0)
         .center()
         .no_shrink()
-        .bg(bg)
-        .stroke(1.0, border)
-        .shadow(2.0, 12.0, Color::BLACK.with_alpha(0.42))
+        .bg(Color::WHITE.with_alpha(0.12 * lit))
         .scale(press)
-        .child(icon(glyph, 15.0, fg));
-    if glass && !active {
-        inner = inner.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
-    }
+        .child(contrast)
+        .child(icon(glyph, 16.0, fg));
     row().id(me).size(42.0, 42.0).center().no_shrink().child(inner)
 }
 
-// squared-smooth pill placed directly above the song title to switch on demand between audio-only and full-window music video
+// frameless Option A Switch to video / Switch to audio control with soft legibility glow so it stays crisp over any cover or video
 pub(super) fn video_mode_pill<'a>(shell: &Shell, ui: &mut Ui, time: f32) -> El<'a> {
     let me = id("fp-video-toggle");
     let lit = hover(ui, me);
     let press = bounce(ui, me, 1.03, 0.95);
-    let glass = crate::theme::is_liquid_glass();
     let active = shell.video_mode;
     let acc = crate::theme::accent();
 
-    let bg = if glass {
-        if active {
-            Color::WHITE.with_alpha(0.20 + 0.10 * lit)
-        } else {
-            Color::WHITE.with_alpha(0.14 + 0.10 * lit)
-        }
-    } else if active {
-        Color::BLACK.with_alpha(0.56).lerp(acc.with_alpha(0.24), 0.22 + 0.18 * lit)
-    } else {
-        Color::BLACK.with_alpha(0.42).lerp(Color::WHITE.with_alpha(0.20), lit)
-    };
-    let stroke_color = if active {
-        acc.with_alpha(if glass { 0.65 } else { 0.50 + 0.18 * lit })
-    } else if glass {
-        Color::WHITE.with_alpha(0.28 + 0.16 * lit)
-    } else {
-        Color::WHITE.with_alpha(0.14 + 0.12 * lit)
-    };
-
-    let (lead_el, label, label_alpha): (El<'a>, &'static str, f32) = if shell.video_loading {
+    let (lead_el, label, text_col): (El<'a>, &'static str, Color) = if shell.video_loading {
         let pulse = 0.72 + 0.28 * (time * 3.5).sin().abs();
         let spinner = paint(move |p: &mut Painter<'_>, r: Rect| {
             let cx = r.x + r.w * 0.5;
@@ -1075,30 +1024,39 @@ pub(super) fn video_mode_pill<'a>(shell: &Shell, ui: &mut Ui, time: f32) -> El<'
         })
         .size(14.0, 14.0)
         .no_shrink();
-        (spinner, "Loading video...", pulse)
+        (spinner, "Loading video...", Color::WHITE.with_alpha(pulse))
     } else if active {
-        (icon("music", 12.5, acc), "Switch to audio", 0.96)
+        (icon("music", 13.0, acc), "Switch to audio", Color::WHITE.lerp(acc, 0.35 + 0.45 * lit))
     } else {
-        (icon("play", 12.5, Color::WHITE.with_alpha(0.90 + 0.10 * lit)), "Switch to video", 0.90 + 0.10 * lit)
+        (
+            icon("play", 12.5, Color::WHITE.with_alpha(0.88).lerp(acc, lit)),
+            "Switch to video",
+            Color::WHITE.with_alpha(0.88).lerp(acc, lit),
+        )
     };
 
-    let mut pill = row()
+    // Soft invisible dark glow behind text so it stays clearly legible even on white covers or bright video scenes
+    let legibility = paint(move |p: &mut Painter<'_>, r: Rect| {
+        p.scene.soft(
+            Rect::new(r.x - 10.0, r.y - 4.0, r.w + 20.0, r.h + 8.0),
+            16.0,
+            18.0,
+            Color::BLACK.with_alpha(0.42 + 0.14 * lit),
+        );
+    })
+    .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+
+    row()
         .id(me)
-        .h(32.0)
-        .px(13.0)
+        .h(28.0)
+        .px(4.0)
         .gap(7.0)
-        .radius(10.0)
         .align_center()
         .no_shrink()
-        .bg(bg)
-        .stroke(if glass || active { 1.0 } else { 0.75 }, stroke_color)
         .scale(press)
+        .child(legibility)
         .child(lead_el)
-        .child(text(label, bold(12.0, Color::WHITE.with_alpha(label_alpha))));
-    if glass {
-        pill = pill.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
-    }
-    pill
+        .child(text(label, bold(12.5, text_col)))
 }
 
 // the moving cover's soft copy flipped across the cover's right edge, laid out like the column (square over a flipped stretch), one ramped quad each and no layer
@@ -1366,25 +1324,24 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>) -> El
         || super::settings_prefs::build_fx_settings(&shell.settings).reverb.enabled;
     let lab_open = shell.settings_ui.open && shell.settings_ui.category == super::settings_prefs::Category::AudioLab;
     let acc = crate::theme::accent();
-    let glass = crate::theme::is_liquid_glass();
 
     let tool_btn = |ui: &mut Ui, me: Id, name: &'static str, open_now: bool, dot: bool| {
         let lit = hover(ui, me);
-        let press = bounce(ui, me, 1.05, 0.93);
+        let press = bounce(ui, me, 1.06, 0.92);
         row()
             .id(me)
             .size(36.0, 36.0)
             .radius(10.0)
             .center()
             .no_shrink()
-            .bg(if open_now { acc } else { Color::WHITE.with_alpha(0.06 + 0.10 * lit) })
+            .bg(Color::WHITE.with_alpha(0.10 * lit))
             .scale(press)
-            .child(icon(name, 15.0, if open_now { crate::theme::BG } else { Color::WHITE.with_alpha(0.84 + 0.16 * lit) }))
+            .child(icon(name, 16.0, if open_now { acc } else { Color::WHITE.with_alpha(0.76 + 0.24 * lit) }))
             .child_if(dot && !open_now, || {
                 div()
-                    .absolute(Some(5.0), Some(5.0), None, None)
-                    .size(5.0, 5.0)
-                    .radius(2.5)
+                    .absolute(Some(6.0), Some(6.0), None, None)
+                    .size(4.5, 4.5)
+                    .radius(2.25)
                     .bg(acc)
             })
     };
@@ -1393,32 +1350,11 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>) -> El
     let sleep_id = id("fp-sleep-badge");
     let sleep_lit = hover(ui, sleep_id);
 
-    let dock_bg = if glass {
-        crate::theme::liquid_modal_tint()
-    } else {
-        Color::rgba(0.08, 0.10, 0.14, 0.78)
-    };
-    let dock_stroke = if glass {
-        crate::theme::liquid_rim()
-    } else {
-        Color::WHITE.with_alpha(0.11)
-    };
-
-    let mut dock_row = row()
-        .p(6.0)
-        .gap(5.0)
-        .radius(14.0)
-        .align_center()
-        .bg(dock_bg)
-        .stroke(1.0, dock_stroke)
-        .shadow(8.0, 24.0, Color::BLACK.with_alpha(0.45));
-    if glass {
-        dock_row = dock_row.glass(crate::theme::liquid_blur() * 0.85, crate::theme::liquid_sat());
-    }
+    let mut dock_row = row().gap(4.0).align_center();
     if let Some(speaker) = speaker {
         dock_row = dock_row
             .child(speaker)
-            .child(div().w(1.0).h(20.0).margin(0.0, 3.0, 0.0, 3.0).bg(Color::WHITE.with_alpha(0.10)));
+            .child(div().w(1.0).h(18.0).margin(0.0, 4.0, 0.0, 4.0).bg(Color::WHITE.with_alpha(0.12)));
     }
     dock_row = dock_row
         .child(tool_btn(ui, viz, "chart", viz_on, false))

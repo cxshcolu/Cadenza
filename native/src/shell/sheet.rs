@@ -36,6 +36,7 @@ pub(crate) enum Target {
     // a playlist living here, editable when it was made on this computer rather than mirrored from a phone or the liked songs
     Own { id: String, name: String, editable: bool },
     Artist { id: String },
+    OutputOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +122,10 @@ impl SheetState {
         self.open
     }
 
+    pub(super) fn anchor_is(&self, anchor: Id) -> bool {
+        self.anchor == anchor
+    }
+
     pub fn close(&mut self) {
         self.open = false;
     }
@@ -178,6 +183,18 @@ pub(super) fn open_sleep_timer(shell: &mut Shell, anchor: Id) {
     s.open = true;
     s.target = Some(Target::Song { song, playlist: None, queued: None });
     s.page = Page::SleepTimer;
+    s.return_to_actions = false;
+    s.anchor = anchor;
+    s.at = None;
+}
+
+// opens the audio output device switcher right over its button in the same glass popover style
+pub(super) fn open_output(shell: &mut Shell, anchor: Id) {
+    shell.lyrics_menu = None;
+    let s = &mut shell.sheet;
+    s.open = true;
+    s.target = Some(Target::OutputOnly);
+    s.page = Page::Output;
     s.return_to_actions = false;
     s.anchor = anchor;
     s.at = None;
@@ -293,6 +310,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
             (play, groups)
         }
         Target::Artist { .. } => ([Item(Act::Shuffle, "shuffle", "Shuffle"), Item(Act::StartRadio, "radio", "Start radio")], vec![vec![Item(Act::Share, "share", "Share")]]),
+        Target::OutputOnly => ([Item(Act::Output, "volume", "Output"), Item(Act::Output, "volume", "Output")], vec![]),
     }
 }
 
@@ -321,6 +339,14 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
             shell.sheet.open = false;
         } else {
             open_sleep_timer(shell, id("fp-sleep-badge"));
+        }
+        return;
+    }
+    if ui.clicked(id("pill-output")) {
+        if shell.sheet.open && shell.sheet.anchor == id("pill-output") {
+            shell.sheet.open = false;
+        } else {
+            open_output(shell, id("pill-output"));
         }
         return;
     }
@@ -526,7 +552,7 @@ fn share(shell: &mut Shell, target: &Target) {
         },
         Target::Playlist(p) => format!("https://music.youtube.com/playlist?list={}", p.id.strip_prefix("VL").unwrap_or(&p.id)),
         Target::Artist { id, .. } => format!("https://music.youtube.com/channel/{id}"),
-        Target::Own { .. } => return shell.toast("Playlists on this computer don't have a link to share yet.".into()),
+        Target::Own { .. } | Target::OutputOnly => return shell.toast("Playlists on this computer don't have a link to share yet.".into()),
     };
     let copied = crate::system::copy_text(link);
     shell.toast(if copied { "Link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
@@ -540,6 +566,7 @@ fn with_songs(shell: &mut Shell, target: &Target, then: Then) {
         Target::Playlist(p) => Waiting::Collection(CollectionId::Playlist(p.id.clone())),
         Target::Own { id, .. } => Waiting::Collection(CollectionId::Playlist(id.clone())),
         Target::Artist { id, .. } => Waiting::Artist(id.clone()),
+        Target::OutputOnly => return,
     };
     if let Waiting::Collection(cid) = &waiting {
         let open = shell.route.as_ref().filter(|r| r.opened.id == *cid).and_then(|r| r.loaded.as_ref()).and_then(|l| l.as_ref().ok());

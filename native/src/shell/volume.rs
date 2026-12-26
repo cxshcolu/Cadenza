@@ -144,7 +144,7 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
         .radius(WIDTH * 0.5)
         .no_shrink()
         .clip()
-        .bg(Color::WHITE.with_alpha(0.18 + 0.1 * lit))
+        .bg(Color::WHITE.with_alpha(0.10 * lit + 0.14 * t))
         .scale(press + (1.0 - press) * t)
         .child(div().absolute(None, Some(0.0), Some(0.0), Some(0.0)).h(height * level).bg(Color::WHITE.with_alpha((0.3 + 0.2 * held) * t)))
         .child_if(t < 0.99, || row().absolute(None, Some(0.0), Some(0.0), Some(0.0)).h(WIDTH).center().child(icon(speaker, 15.0, Color::WHITE.with_alpha(1.0 - t))));
@@ -218,7 +218,7 @@ pub(super) fn horizontal_control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bo
         .radius(WIDTH * 0.5)
         .no_shrink()
         .clip()
-        .bg(Color::WHITE.with_alpha(0.18 + 0.1 * lit))
+        .bg(Color::WHITE.with_alpha(0.10 * lit + 0.14 * t))
         .scale(press + (1.0 - press) * t)
         .child(
             div()
