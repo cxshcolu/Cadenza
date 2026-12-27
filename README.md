@@ -20,9 +20,9 @@
 
 > [!WARNING]
 > $\color{#eab308}\textbf{Cadenza is currently in Beta.}$
-> Features, layouts, and playback engines are still being actively tuned and refined — you may occasionally run into rough edges, visual quirks, or breaking changes between updates.
+> Features, layouts, and playback engines are still being actively tuned and refined you may occasionally run into rough edges, visual quirks, or breaking changes between updates. So whatever you see in the app may change depending on the updates/changes I do.
 >
-> **Solo Developer Notice:** This project is built and maintained by a single developer, relying heavily on feedback and suggestions from friends and the community. Updates, bug fixes, and new features ship at a solo-dev pace — your patience and ideas mean a lot!
+> *This project is built and maintained by a single developer, relying heavily on feedback and suggestions from friends and the community. Updates, bug fixes, and new features ship at a one piece pacing and your patience and ideas mean a lot!*
 
 ---
 
