@@ -7,6 +7,7 @@
   <p>A fast music player for Windows.</p>
 
   <p>
+    <img src="https://img.shields.io/badge/status-Beta-eab308?style=flat-square" alt="Status: Beta"/>
     <img src="https://img.shields.io/badge/license-GPL--3.0-f5a623?style=flat-square" alt="License: GPL-3.0"/>
     <img src="https://img.shields.io/badge/platform-Windows-34d399?style=flat-square" alt="Platform: Windows"/>
   </p>
@@ -17,14 +18,20 @@
 
 </div>
 
+> [!WARNING]
+> $\color{#eab308}\textbf{Cadenza is currently in Beta.}$
+> Features, layouts, and playback engines are still being actively tuned and refined — you may occasionally run into rough edges, visual quirks, or breaking changes between updates.
+>
+> **Solo Developer Notice:** This project is built and maintained by a single developer, relying heavily on feedback and suggestions from friends and the community. Updates, bug fixes, and new features ship at a solo-dev pace — your patience and ideas mean a lot!
+
 ---
 
 ## Features
 
-- **Music & Local Files:** Stream songs, play local audio files, browse Home and Daily Mixes, and save songs for offline listening.
+- **Music & Local Files:** Stream songs (including **Lossless FLAC** when available with live codec badges), play local audio files, browse Home and Daily Mixes, and save songs for offline listening.
 - **Music Videos:** Switch between audio and music videos with captions.
-- **Audio Lab:** Equalizer, 8D Audio, Reverb, Speed & Vibe, Peak Limiter, and smooth song transitions.
-- **Synced Lyrics:** Word-by-word lyrics, ad-libs, duet layout, romanization, and translation.
+- **Sound Deck:** Audio Quality & Lossless controls, Equalizer, 8D Audio, Reverb, Speed & Vibe, Peak Limiter, and smooth song transitions.
+- **Synced Lyrics & Sharing:** Word-by-word lyrics, ad-libs, duet layout, romanization, translation, and Share Lyrics Studio (PNG cards & synced Karaoke MP4).
 - **Custom Looks:** Liquid Glass style, accent colors, animated covers, and custom image, GIF, or video wallpapers.
 - **Sync & Integrations:** Link Discord or Google to sync playlists and likes, show Discord Rich Presence, import from Spotify, and track your listening stats.
 

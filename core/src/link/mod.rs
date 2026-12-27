@@ -1203,8 +1203,8 @@ impl LinkHub {
             .unwrap_or(6.0)
             .clamp(1.0, 12.0);
         json!([
-            { "key": "eqEnabled", "section": "Audio Lab", "title": "Equalizer", "type": "switch", "value": eq_enabled },
-            { "key": "eqPreset", "section": "Audio Lab", "title": "Equalizer preset", "type": "choice", "value": eq_preset, "options": eq_options },
+            { "key": "eqEnabled", "section": "Sound Deck", "title": "Equalizer", "type": "switch", "value": eq_enabled },
+            { "key": "eqPreset", "section": "Sound Deck", "title": "Equalizer preset", "type": "choice", "value": eq_preset, "options": eq_options },
             { "key": "transition", "section": "Playback", "title": "Song transition", "type": "choice", "value": transition,
               "options": [{ "value": "gapless", "label": "Gapless" }, { "value": "crossfade", "label": "Crossfade" }] },
             { "key": "crossfadeSeconds", "section": "Playback", "title": "Crossfade length", "type": "seconds",

@@ -293,6 +293,7 @@ impl Shell {
         let promoted = !fresh && self.play.queued_id.as_deref() == Some(song.id.as_str()) && self.player.play_queued();
         if !promoted {
             self.player.stop();
+            self.stream_meta = None;
             if !fresh && self.play.want_next.as_deref() == Some(song.id.as_str()) {
                 // its stream is already on the way, so it plays as soon as it lands
                 self.play.want_next = None;
@@ -300,9 +301,14 @@ impl Shell {
                 self.backend.stream(&song, high_quality_stream(&self.settings), fresh);
             }
             self.play.want_now = Some(song.id.clone());
+        } else if let Some(meta) = self.queued_stream_meta.take() {
+            self.stream_meta = Some(meta);
         }
         self.play.queued_id = None;
         self.begin_song(song);
+        if promoted && self.settings.audio_quality == "lossless" {
+            self.trigger_lossless_upgrade();
+        }
     }
 
     // everything that follows a new song, whether it was picked or the speaker moved on to it by itself
@@ -322,14 +328,15 @@ impl Shell {
         self.video_offset_secs = 0.0;
         self.video_ready_at = None;
         self.video_qualities.clear();
+        // Always fetch lyrics even while unfocused/minimized so lyrics are ready immediately
+        self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
+        self.lyrics = LyricsState::Finding;
         if self.hidden || self.restricted {
-            // defer lyrics and video fetches until the window comes back so background playback stays tiny
-            self.lyrics = LyricsState::Nothing;
+            // defer heavy GPU video and animated cover fetches until the window comes back
             self.video_loading = self.video_mode && song.source.as_deref() != Some("local");
             self.bg_media_pending = true;
         } else {
             self.bg_media_pending = false;
-            self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
             let hq = canvas_high_quality(&self.settings);
             if animated_covers_enabled(&self.settings) {
                 self.backend.canvas(song.clone(), hq);
@@ -344,7 +351,6 @@ impl Shell {
             } else {
                 self.video_loading = false;
             }
-            self.lyrics = LyricsState::Finding;
         }
         self.lyrics_source = None;
         if let Some((done, started, heard)) = self.integrations.take_listen() {
@@ -524,6 +530,7 @@ impl Shell {
                 Ok(song) => {
                     let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
                     let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                    let is_flac = song.meta.codec.to_uppercase().contains("FLAC");
                     self.stream_meta = Some(song.meta);
                     self.player.load(song.buffer, duration, loudness);
                     // a song restored from last time carries on from the second it was left at
@@ -532,6 +539,12 @@ impl Shell {
                     }
                     // the stall clock starts over now the song is here, so the wait for its link isn't counted twice
                     self.play.stall = None;
+                    if self.settings.audio_quality == "lossless"
+                        && !is_flac
+                        && pref_bool(&self.settings, &["audioQuality", "instantFallback"], true)
+                    {
+                        self.trigger_lossless_upgrade();
+                    }
                 }
                 Err(message) => self.playback_failed(message),
             }
@@ -548,6 +561,31 @@ impl Shell {
                 self.play.queued_id = Some(song_id);
             }
         }
+    }
+
+    pub(crate) fn trigger_lossless_upgrade(&mut self) {
+        let Some(song) = self.current.clone() else { return };
+        if song.source.is_some() {
+            return;
+        }
+        let cur_flac = self
+            .stream_meta
+            .as_ref()
+            .is_some_and(|m| m.media_id == song.id && m.codec.to_uppercase().contains("FLAC"));
+        if cur_flac {
+            return;
+        }
+        self.backend.upgrade_lossless(song);
+    }
+
+    pub(crate) fn accept_lossless_upgrade(&mut self, song_id: String, stream: Playable) {
+        if self.current.as_ref().is_none_or(|s| s.id != song_id) {
+            return;
+        }
+        let loudness = if self.settings.normalize_volume { stream.loudness_db } else { None };
+        let duration = stream.duration.unwrap_or_else(|| self.player.duration());
+        self.stream_meta = Some(stream.meta);
+        self.player.swap_seamless(stream.buffer, duration, loudness);
     }
 
     // the radio only replaces a queue that's still just the one song it was asked for
@@ -686,6 +724,13 @@ impl Shell {
                 self.playback_failed(message);
             }
         }
+        if self.player.take_swap_completed() {
+            let hi_res = self
+                .player
+                .stats()
+                .is_some_and(|s| s.decoded.bit_depth.is_some_and(|b| b > 16) || s.decoded.sample_rate.is_some_and(|r| r > 48_000));
+            self.toast(if hi_res { "Upgraded to Hi-Res FLAC.".into() } else { "Upgraded to Lossless FLAC.".into() });
+        }
         if self.player.take_switched() {
             // the crossfade (or a gapless join) carried the sound into the queued song
             let at = self.play.queued_id.take().and_then(|q| self.queue.iter().skip(self.index + 1).position(|s| s.id == q).map(|p| self.index + 1 + p));
@@ -698,6 +743,9 @@ impl Shell {
                 }
                 if let Some(song) = self.queue.get(at).cloned() {
                     self.begin_song(song);
+                    if self.settings.audio_quality == "lossless" {
+                        self.trigger_lossless_upgrade();
+                    }
                 }
             }
         }

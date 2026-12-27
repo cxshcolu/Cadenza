@@ -63,6 +63,7 @@ enum Act {
     AudioLab,
     Output,
     InMyPlaylists,
+    ShareLyrics,
 }
 
 // one card or row, what it does, its icon and its words
@@ -258,11 +259,12 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                 let mut player_group = vec![
                     Item(Act::SongDetails, "info", "Song details"),
                     Item(Act::ToggleYtVideo, "play", "Music video"),
-                    Item(Act::AudioLab, "sparkles", "Sound Lab settings"),
+                    Item(Act::AudioLab, "sparkles", "Sound Deck"),
                     Item(Act::ToggleHqCovers, "album", "High quality covers"),
                     Item(Act::SleepTimer, "clock", "Sleep timer"),
                 ];
                 if !shell.phone {
+                    player_group.insert(0, Item(Act::ShareLyrics, "lyrics", "Share lyrics"));
                     player_group.push(Item(Act::Output, "volume", "Device output"));
                 }
                 groups.push(player_group);
@@ -500,6 +502,10 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         (Act::PlayNext, _) => with_songs(shell, &target, Then::PlayNext),
         (Act::AddToQueue, _) => with_songs(shell, &target, Then::AddToQueue),
         (Act::StartRadio, _) => with_songs(shell, &target, Then::Radio),
+        (Act::ShareLyrics, _) => {
+            let sung = super::lyrics::sung_line(&shell.lyrics, shell.lyrics_clock()).unwrap_or(0);
+            super::share_lyrics::ShareLyricsUi::open_from_shell(shell, sung);
+        }
         _ => {}
     }
 }
@@ -930,6 +936,14 @@ fn menu_row<'a>(shell: &Shell, ui: &mut Ui, Item(act, glyph, name): Item) -> El<
             Some((if hq { "Best".into() } else { "Light".into() }, hq))
         }
         Act::SleepTimer => shell.sleep_timer.badge().map(|b| (b, true)),
+        Act::ShareLyrics => {
+            let seen = pref_bool(&shell.settings, &["ui", "shareLyricsSeen"], false);
+            if !seen {
+                Some(("New".into(), true))
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     let mut line = row()

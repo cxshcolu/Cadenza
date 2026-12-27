@@ -493,7 +493,7 @@ const KO: &[(&str, &str)] = &[
     // settings categories and pages
     ("Search settings", "설정 검색"),
     ("No settings match that.", "일치하는 설정이 없어요."),
-    ("Audio Lab", "오디오 랩"),
+    ("Sound Deck", "사운드 덱"),
     ("Playback", "재생"),
     ("App behaviour", "앱 동작"),
     ("Customisation", "꾸미기"),

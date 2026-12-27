@@ -32,6 +32,7 @@ mod settings_integrations;
 mod settings_modules;
 pub(crate) mod settings_prefs;
 mod playlist_form;
+mod share_lyrics;
 mod sheet;
 mod sleep_timer;
 mod song_details;
@@ -176,6 +177,8 @@ pub struct Shell {
     pub lyrics_open: bool,
     // the sheet every menu opens in, what it's about and where it opened from
     pub sheet: sheet::SheetState,
+    // desktop share lyrics studio modal
+    pub(crate) share_lyrics: share_lyrics::ShareLyricsUi,
     // cached song about data for the shared song details menu pages
     pub song_about: song_details::SongAboutCache,
     // countdown state for the sleep timer inside the shared menu
@@ -455,6 +458,7 @@ impl Shell {
             storage: StorageStats::default(),
             link_state: None,
             settings_ui: settings::SettingsUi::default(),
+            share_lyrics: share_lyrics::ShareLyricsUi::default(),
             onboarding: onboarding::OnboardingUi::default(),
             splash: splash::SplashState::new(),
             wallpaper: wallpaper::WallpaperState::default(),
@@ -484,6 +488,14 @@ impl Shell {
             #[cfg(any(target_os = "linux", windows))]
             tray: tray_bridge::TrayState::default(),
         })
+    }
+
+    pub fn submit_lossless_token(&mut self, token: String) {
+        self.backend.submit_lossless_token(token);
+    }
+
+    pub fn open_lossless_check(&mut self) {
+        self.window_request = Some(WindowRequest::OpenLosslessCheck);
     }
 
     pub fn open_settings(&mut self, cat: Option<&str>, sub: Option<&str>) {
@@ -858,6 +870,18 @@ impl Shell {
                 self.lyrics_found = Some((song_id, found));
             }
             Reply::Stream { song_id, result } => self.accept_stream(song_id, result),
+            Reply::LosslessUpgrade { song_id, stream } => self.accept_lossless_upgrade(song_id, stream),
+            Reply::LosslessNeedsCheck => {
+                self.toast("Verify Lossless in the check window to enable FLAC.".into());
+                self.window_request = Some(WindowRequest::OpenLosslessCheck);
+            }
+            Reply::LosslessSessionSaved(res) => match res {
+                Ok(_) => {
+                    self.toast("Lossless verified — upgrading stream to FLAC.".into());
+                    self.trigger_lossless_upgrade();
+                }
+                Err(e) => self.toast(format!("Lossless check failed: {e}")),
+            },
             Reply::Next { song_id, result } => self.accept_next(song_id, result),
             Reply::More { seed, result } => self.accept_more(seed, result),
             Reply::Collection { id, result } => {
@@ -1771,6 +1795,7 @@ impl Shell {
             if !m.phone {
                 profiles::draw_popout(self, ui, scene, text, m.width, m.height);
                 settings::draw(self, ui, scene, text, m.width, m.height);
+                share_lyrics::draw(self, ui, scene, text, m.width, m.height, time);
             }
         }
         onboarding::draw(self, ui, scene, text, m.width, m.height, time);
@@ -1822,7 +1847,7 @@ impl Shell {
         if self.profiles.gate {
             return false;
         }
-        let modals_clear = !self.settings_ui.open && !self.playlist_form.is_open() && !self.onboarding.open;
+        let modals_clear = !self.settings_ui.open && !self.playlist_form.is_open() && !self.onboarding.open && !self.share_lyrics.open;
         let fp_keys = self.full_open && modals_clear;
         match (key, cmd, alt) {
             // hardware media keys & escape always work
@@ -1898,6 +1923,8 @@ impl Shell {
                     _ => self.onboarding.open = false,
                 }
             }
+        } else if self.share_lyrics.open {
+            self.share_lyrics.close();
         } else if self.profiles.popout_open {
             self.profiles.popout_open = false;
         } else if self.settings_ui.open && self.settings_ui.audio_lab_sub.is_some() {

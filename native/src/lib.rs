@@ -16,6 +16,7 @@ mod mcp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mpris;
 mod pages;
+mod share_export;
 mod shell;
 #[cfg(target_os = "windows")]
 mod smtc;
@@ -279,6 +280,10 @@ struct Running {
     // tells macos the app is busy while music plays, so a hidden window isn't put to sleep
     #[cfg(target_os = "macos")]
     awake: mac_activity::Awake,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pending_lossless_check: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    lossless_check: Option<(webview::WebViewHost, Arc<Mutex<Option<String>>>, Instant)>,
 }
 
 // the window hidden to the tray, and its size and maximised state for bringing it back the way it was
@@ -348,6 +353,22 @@ impl ApplicationHandler for App {
         // events still queued for a window the tray destroyed are dropped
         let Some(window) = r.window.clone().filter(|w| w.id() == id) else { return };
         let scale = window.scale_factor();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some((ref wv, _, _)) = r.lossless_check {
+            match &event {
+                WindowEvent::Resized(sz) if sz.width > 0 => {
+                    wv.set_banner_position(sz.width as f64 / scale);
+                }
+                WindowEvent::KeyboardInput { event: ke, .. }
+                    if ke.state == ElementState::Pressed && ke.logical_key == Key::Named(NamedKey::Escape) =>
+                {
+                    r.lossless_check = None;
+                    r.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
                 if !r.close_to_tray() {
@@ -675,6 +696,54 @@ impl ApplicationHandler for App {
         if let Some(token) = r.tray.pending_show.take() {
             r.show_window(event_loop, token);
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if std::mem::take(&mut r.pending_lossless_check) && r.lossless_check.is_none() {
+            if let Some(ref win) = r.window {
+                let lw = win.inner_size().width as f64 / win.scale_factor().max(0.5);
+                let data_dir = cadenza_core::profiles::base_dir().join("webview_profile");
+                match webview::WebViewHost::open_embedded_banner(
+                    win,
+                    cadenza_core::lossless::CHALLENGE_URL,
+                    data_dir,
+                    lw,
+                ) {
+                    Ok(host) => {
+                        r.lossless_check = Some((host, Arc::new(Mutex::new(None)), Instant::now()));
+                    }
+                    Err(e) => {
+                        r.shell.toast(format!("Couldn't open verification banner: {e}"));
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some((ref wv, ref slot, ref mut last_poll)) = r.lossless_check {
+            let token = slot.lock().ok().and_then(|mut s| s.take());
+            if let Some(tok) = token {
+                r.lossless_check = None;
+                r.shell.submit_lossless_token(tok);
+                r.dirty = true;
+            } else if last_poll.elapsed() >= Duration::from_millis(500) {
+                *last_poll = Instant::now();
+                let s_clone = slot.clone();
+                let _ = wv.eval_with_result(
+                    "(function(){var e=document.querySelector('[name=\"cf-turnstile-response\"]');return e&&e.value?e.value:'';})()",
+                    move |res| {
+                        if let Ok(v) = res {
+                            let clean = v.trim().trim_matches('"').to_string();
+                            if clean.len() > 10 {
+                                if let Ok(mut g) = s_clone.lock() {
+                                    *g = Some(clean);
+                                }
+                            }
+                        }
+                    },
+                );
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(250)));
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(250)));
+            }
+        }
         if r.is_hidden() {
             // nothing is drawn, but backend replies and playback keep moving while hidden
             if r.dirty || (r.shell.needs_background() && r.next_background.is_none_or(|at| now >= at)) {
@@ -896,6 +965,10 @@ impl Running {
             blur_after_frame: false,
             #[cfg(target_os = "macos")]
             awake: mac_activity::Awake::default(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            pending_lossless_check: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            lossless_check: None,
         })
     }
 
@@ -1348,6 +1421,12 @@ impl Running {
             (shell::WindowRequest::ToggleFullscreen, Some(window)) => toggle_fullscreen(&window),
             (shell::WindowRequest::ExitFullscreen, Some(window)) => window.set_fullscreen(None),
             (shell::WindowRequest::MiniPlayer(enable), Some(window)) => self.set_mini_player(&window, enable),
+            (shell::WindowRequest::OpenLosslessCheck, _) => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    self.pending_lossless_check = true;
+                }
+            }
         }
     }
 

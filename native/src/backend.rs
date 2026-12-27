@@ -118,6 +118,9 @@ pub enum Reply {
     Canvas { song_id: String, clip: Option<PathBuf> },
     CollectionCanvas { key: String, clip: Option<PathBuf> },
     Stream { song_id: String, result: Result<Playable, String> },
+    LosslessUpgrade { song_id: String, stream: Playable },
+    LosslessNeedsCheck,
+    LosslessSessionSaved(Result<i64, String>),
     Next { song_id: String, result: Result<NextResult, String> },
     // more songs for autoplay, carrying on the radio that seed started
     More { seed: String, result: Result<NextResult, String> },
@@ -275,6 +278,8 @@ enum Request {
     Canvas { song: SongItem, high_quality: bool },
     CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
     Stream { song: SongItem, high_quality: bool, fresh: bool },
+    UpgradeLossless { song: SongItem },
+    LosslessToken { token: String },
     // songs keep failing, so playback's connections and youtube session start over
     Recover,
     Next(String),
@@ -629,12 +634,14 @@ tokio::spawn(async move {
                         });
                     }
 
+                    let lossless_cache: LosslessCache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
                     while let Some(request) = incoming.recv().await {
                         let mods = mods.clone();
                         let scrobble_queue = scrobble_queue.clone();
                         let translate_cache = translate_cache.clone();
                         let mv_cache = mv_cache.clone();
                         let artist_avatar_cache = artist_avatar_cache.clone();
+                        let lossless_cache = lossless_cache.clone();
                         let discord_oauth_cancel = discord_oauth_cancel.clone();
                         let google_oauth_cancel = google_oauth_cancel.clone();
                         let spotify_oauth_cancel = spotify_oauth_cancel.clone();
@@ -965,11 +972,50 @@ tokio::spawn(async move {
                                     // a module that plays songs gets the first go, and youtube plays what none of them have
                                     let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
                                     let mut result = linked_or_local(&link, &local, &song).await;
+                                    let settings = if result.is_none() && song.source.is_none() {
+                                        Some(library.get_settings().await)
+                                    } else {
+                                        None
+                                    };
+                                    let want_lossless = settings.as_ref().is_some_and(|s| s.audio_quality == "lossless");
                                     if result.is_none() && song.source.is_none() && !fresh {
                                         if let Some(dl) = crate::audio::disk_cache::get_download(&song_id) {
                                             result = Some(Ok(dl));
                                         } else if let Some(cached) = crate::audio::disk_cache::get(&song_id) {
-                                            result = Some(Ok(cached));
+                                            let cached_is_flac = cached.meta.codec.to_uppercase().contains("FLAC");
+                                            if cached_is_flac || !want_lossless {
+                                                result = Some(Ok(cached));
+                                            } else if let Some(flac) = take_warm_lossless(&lossless_cache, &song_id) {
+                                                let dur = flac.duration_secs.or_else(|| song.duration.map(|d| d as f64));
+                                                result = Some(Ok(start_lossless_stream(&innertube, &song_id, flac, dur)));
+                                            } else {
+                                                result = Some(Ok(cached));
+                                            }
+                                        }
+                                    }
+                                    if result.is_none() && song.source.is_none() && want_lossless {
+                                        if let Some(flac) = take_warm_lossless(&lossless_cache, &song_id) {
+                                            let dur = flac.duration_secs.or_else(|| song.duration.map(|d| d as f64));
+                                            result = Some(Ok(start_lossless_stream(&innertube, &song_id, flac, dur)));
+                                        } else if let Some(ref s) = settings {
+                                            let instant_fb = s.prefs.pointer("/audioQuality/instantFallback").and_then(Value::as_bool).unwrap_or(true);
+                                            if !instant_fb {
+                                                let wait_secs = s.prefs.pointer("/audioQuality/providerWaitSecs").and_then(Value::as_u64).unwrap_or(8);
+                                                let studio_only = s.prefs.pointer("/audioQuality/studioOnly").and_then(Value::as_bool).unwrap_or(false);
+                                                let session = active_lossless_session(s);
+                                                match cadenza_core::lossless::resolve_flac(&innertube.http, &song, session.as_deref(), wait_secs, studio_only).await {
+                                                    cadenza_core::lossless::LosslessOutcome::Found(flac) => {
+                                                        remember_lossless(&lossless_cache, &song_id, &flac);
+                                                        let dur = flac.duration_secs.or_else(|| song.duration.map(|d| d as f64));
+                                                        result = Some(Ok(start_lossless_stream(&innertube, &song_id, flac, dur)));
+                                                    }
+                                                    cadenza_core::lossless::LosslessOutcome::NeedsVerification => {
+                                                        let _ = outgoing.send(Reply::LosslessNeedsCheck);
+                                                        wake();
+                                                    }
+                                                    cadenza_core::lossless::LosslessOutcome::Unavailable => {}
+                                                }
+                                            }
                                         }
                                     }
                                     if result.is_none() && song.source.is_none() {
@@ -1007,6 +1053,49 @@ tokio::spawn(async move {
                                 Request::Recover => {
                                     innertube.recover().await;
                                     None
+                                }
+                                Request::UpgradeLossless { song } => {
+                                    if song.source.is_some() {
+                                        None
+                                    } else {
+                                        let settings = library.get_settings().await;
+                                        let wait_secs = settings.prefs.pointer("/audioQuality/providerWaitSecs").and_then(Value::as_u64).unwrap_or(8);
+                                        let studio_only = settings.prefs.pointer("/audioQuality/studioOnly").and_then(Value::as_bool).unwrap_or(false);
+                                        let session = active_lossless_session(&settings);
+                                        match cadenza_core::lossless::resolve_flac(&innertube.http, &song, session.as_deref(), wait_secs, studio_only).await {
+                                            cadenza_core::lossless::LosslessOutcome::Found(flac) => {
+                                                remember_lossless(&lossless_cache, &song.id, &flac);
+                                                let dur = flac.duration_secs.or_else(|| song.duration.map(|d| d as f64));
+                                                Some(Reply::LosslessUpgrade {
+                                                    song_id: song.id.clone(),
+                                                    stream: start_lossless_stream(&innertube, &song.id, flac, dur),
+                                                })
+                                            }
+                                            cadenza_core::lossless::LosslessOutcome::NeedsVerification => Some(Reply::LosslessNeedsCheck),
+                                            cadenza_core::lossless::LosslessOutcome::Unavailable => None,
+                                        }
+                                    }
+                                }
+                                Request::LosslessToken { token } => {
+                                    match cadenza_core::lossless::exchange_turnstile_token(&innertube.http, &token).await {
+                                        Ok(sess) => {
+                                            let mut settings = library.get_settings().await;
+                                            crate::shell::settings_prefs::set_pref(
+                                                &mut settings,
+                                                &["audioQuality", "monochromeSession"],
+                                                serde_json::json!(sess.value),
+                                            );
+                                            crate::shell::settings_prefs::set_pref(
+                                                &mut settings,
+                                                &["audioQuality", "monochromeSessionExpires"],
+                                                serde_json::json!(sess.expires_at),
+                                            );
+                                            library.update_settings(settings.clone()).await;
+                                            let _ = outgoing.send(Reply::Settings(settings));
+                                            Some(Reply::LosslessSessionSaved(Ok(sess.expires_at)))
+                                        }
+                                        Err(e) => Some(Reply::LosslessSessionSaved(Err(e))),
+                                    }
                                 }
                                 Request::Collection(id) => {
                                     let result = load_collection(&innertube, &library, &id).await;
@@ -2834,6 +2923,14 @@ tokio::spawn(async move {
     pub fn downloaded_ids(&self) {
         let _ = self.requests.send(Request::DownloadedIds);
     }
+
+    pub fn upgrade_lossless(&self, song: SongItem) {
+        let _ = self.requests.send(Request::UpgradeLossless { song });
+    }
+
+    pub fn submit_lossless_token(&self, token: String) {
+        let _ = self.requests.send(Request::LosslessToken { token });
+    }
 }
 
 // last.fm sign in trades a token approved in the browser for a session, waiting up to three minutes for the approval
@@ -3930,6 +4027,81 @@ async fn start_device_stream(link: &Arc<LinkHub>, device_id: &str, song: &SongIt
     let buffer = StreamBuffer::new();
     tokio::spawn(download_from_device(link.clone(), device_id.to_string(), path, url, buffer.clone()));
     Ok(Playable { buffer, duration, loudness_db: None, meta })
+}
+
+type LosslessCache = Arc<std::sync::Mutex<std::collections::HashMap<String, (cadenza_core::lossless::LosslessStream, std::time::Instant)>>>;
+
+fn remember_lossless(cache: &LosslessCache, song_id: &str, stream: &cadenza_core::lossless::LosslessStream) {
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 128 {
+            let cutoff = std::time::Instant::now() - Duration::from_secs(15 * 60);
+            g.retain(|_, (_, at)| *at > cutoff);
+        }
+        g.insert(song_id.to_string(), (stream.clone(), std::time::Instant::now()));
+    }
+}
+
+fn take_warm_lossless(cache: &LosslessCache, song_id: &str) -> Option<cadenza_core::lossless::LosslessStream> {
+    let g = cache.lock().ok()?;
+    let (stream, at) = g.get(song_id)?;
+    (at.elapsed() < Duration::from_secs(15 * 60)).then(|| stream.clone())
+}
+
+fn active_lossless_session(settings: &AppSettings) -> Option<String> {
+    let val = settings.prefs.pointer("/audioQuality/monochromeSession").and_then(Value::as_str)?;
+    if val.trim().is_empty() {
+        return None;
+    }
+    let exp = settings.prefs.pointer("/audioQuality/monochromeSessionExpires").and_then(Value::as_i64).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if exp > now + 30 {
+        Some(val.to_string())
+    } else {
+        None
+    }
+}
+
+fn start_lossless_stream(
+    innertube: &Arc<InnerTube>,
+    song_id: &str,
+    flac: cadenza_core::lossless::LosslessStream,
+    duration: Option<f64>,
+) -> Playable {
+    let label = if flac.hi_res {
+        format!("Hi-Res FLAC · {}-bit / {:.1} kHz", flac.bits_per_sample, flac.sample_rate as f64 / 1000.0)
+    } else {
+        format!("FLAC · {}-bit / {:.1} kHz", flac.bits_per_sample, flac.sample_rate as f64 / 1000.0)
+    };
+    let info = StreamInfo {
+        url: flac.url,
+        proxy_url: String::new(),
+        headers: Default::default(),
+        codec: flac.codec.clone(),
+        sample_rate: Some(flac.sample_rate),
+        bitrate: None,
+        loudness_db: None,
+        expires_at_unix: 1,
+        is_hls: false,
+        approx_duration: duration,
+        format_label: label,
+        content_length: None,
+        mime_type: Some(flac.mime.clone()),
+        patched_init: None,
+    };
+    let buffer = StreamBuffer::new();
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), true, info, buffer.clone()));
+    let meta = StreamMeta {
+        provider: "Lossless · FLAC".into(),
+        codec: flac.codec,
+        mime: Some(flac.mime),
+        sample_rate: Some(flac.sample_rate),
+        media_id: song_id.to_string(),
+        ..StreamMeta::default()
+    };
+    Playable { buffer, duration, loudness_db: None, meta }
 }
 
 // a soundcloud fallback stream downloads natively and caches to the 2 GB disk cache just like youtube

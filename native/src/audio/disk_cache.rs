@@ -76,6 +76,16 @@ fn audio_path(song_id: &str) -> PathBuf {
     cache_dir().join(format!("{}.audio", safe_id(song_id)))
 }
 
+/// Returns the on-disk cached audio path if the song is already cached.
+pub fn existing_audio_path(song_id: &str) -> Option<PathBuf> {
+    let ap = audio_path(song_id);
+    if fs::metadata(&ap).map(|m| m.len() >= 4096).unwrap_or(false) {
+        Some(ap)
+    } else {
+        None
+    }
+}
+
 fn meta_path(song_id: &str) -> PathBuf {
     cache_dir().join(format!("{}.meta.json", safe_id(song_id)))
 }
@@ -103,7 +113,11 @@ pub fn get(song_id: &str) -> Option<Playable> {
         duration: meta.duration,
         loudness_db: meta.loudness_db,
         meta: StreamMeta {
-            provider: "YouTube Music · Cached".into(),
+            provider: if meta.codec.to_uppercase().contains("FLAC") {
+                "Lossless · FLAC (Cached)".into()
+            } else {
+                "YouTube Music · Cached".into()
+            },
             codec: meta.codec,
             mime: meta.mime,
             sample_rate: meta.sample_rate,

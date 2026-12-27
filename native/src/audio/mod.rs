@@ -1,7 +1,7 @@
 // playback, the song downloads into memory, a decoder thread turns it into samples and the speaker plays them from a ring
 
 pub mod autoeq;
-mod decode;
+pub(crate) mod decode;
 pub mod disk_cache;
 pub mod eq;
 pub mod fx;
@@ -76,6 +76,8 @@ pub(crate) struct Shared {
     pub speed: AtomicU32,
     // frames the speaker has played since the position was last set
     pub played: AtomicU64,
+    // exact decoder timeline in output frames for sample-accurate mid-song quality swaps
+    pub decoded_frames: AtomicU64,
     // where in the song that counting started, in milliseconds
     pub base_ms: AtomicU64,
     // set by the decoder after a seek or a new song, and the speaker drops everything queued and clears it
@@ -85,6 +87,8 @@ pub(crate) struct Shared {
     // the output frame where the next song begins (none is the u64 max) and the speaker's word that it got there
     pub switch_at: AtomicU64,
     pub switched: AtomicBool,
+    // set once a seamless mid-song quality swap (e.g. AAC -> FLAC) actually finishes
+    pub swap_completed: AtomicBool,
     pub crossfade_ms: AtomicU32,
     // the sound output went away (unplugged, switched off), so the player opens it again
     pub lost: AtomicBool,
@@ -104,12 +108,14 @@ impl Default for Shared {
             gain: AtomicU32::new(1.0f32.to_bits()),
             speed: AtomicU32::new(1.0f32.to_bits()),
             played: AtomicU64::new(0),
+            decoded_frames: AtomicU64::new(0),
             base_ms: AtomicU64::new(0),
             flush: AtomicBool::new(false),
             decoded_all: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             switch_at: AtomicU64::new(u64::MAX),
             switched: AtomicBool::new(false),
+            swap_completed: AtomicBool::new(false),
             crossfade_ms: AtomicU32::new(0),
             lost: AtomicBool::new(false),
             beats: AtomicU64::new(0),
@@ -203,6 +209,72 @@ impl Player {
     // starts a downloaded (or downloading) song from the top, and loudness_db is youtube's measure used to even songs out
     pub fn load(&mut self, source: Arc<StreamBuffer>, duration: f64, loudness_db: Option<f64>) {
         self.start(Song { source, duration, gain: evening(loudness_db) });
+    }
+
+    pub fn take_swap_completed(&self) -> bool {
+        self.shared.swap_completed.swap(false, Ordering::AcqRel)
+    }
+
+    // seamlessly upgrades the playing song to a higher quality stream (e.g. FLAC) off-thread on the exact decoder clock
+    pub fn swap_seamless(&mut self, source: Arc<StreamBuffer>, duration: f64, loudness_db: Option<f64>) {
+        if self.current.is_none() {
+            return;
+        }
+        let Some(commands) = self.commands.clone() else { return };
+        let Some(out_rate) = self.output.as_ref().map(|o| o.rate) else { return };
+        let shared = self.shared.clone();
+        let gain = evening(loudness_db);
+        let song = Song { source: source.clone(), duration, gain };
+        self.current = Some(song);
+        std::thread::Builder::new()
+            .name("cadenza-flac-prep".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !source.has_enough(256 * 1024) {
+                    if source.dropped() || source.failed() || Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let Ok(mut session) = decode::open_session(source.clone(), out_rate) else {
+                    return;
+                };
+                let dec_secs = || shared.decoded_frames.load(Ordering::Acquire) as f64 / out_rate as f64;
+                // Give Hi-Res FLAC a generous 1.2s lead to seek/download without falling behind the decoder clock
+                let mut target = (dec_secs() + 1.20).max(0.0);
+                if duration > 2.0 && target >= duration - 2.0 {
+                    return;
+                }
+                if !session.seek_to_verified(target, out_rate) {
+                    return;
+                }
+                // If seeking took longer than 1.1s on a large Hi-Res file, re-seek once now that the stream is hot
+                if dec_secs() >= target - 0.08 {
+                    target = (dec_secs() + 0.90).max(0.0);
+                    if duration > 2.0 && target >= duration - 2.0 {
+                        return;
+                    }
+                    if !session.seek_to_verified(target, out_rate) {
+                        return;
+                    }
+                }
+                while dec_secs() < target - 0.015 {
+                    if source.dropped() || source.failed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+                if !source.dropped() {
+                    let _ = commands.send(Command::SwapReady {
+                        session: Box::new(session),
+                        buffer: source,
+                        gain,
+                        duration,
+                        at_secs: target,
+                    });
+                }
+            })
+            .ok();
     }
 
     // starts the song that was queued to follow right now from its top, false when there wasn't one

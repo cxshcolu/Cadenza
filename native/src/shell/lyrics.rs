@@ -251,6 +251,53 @@ pub(crate) fn clicked_time(ui: &Ui, look: &LyricsLook, state: &LyricsState) -> O
     None
 }
 
+// right-click on any lyric line opens Share Lyrics Studio pre-focused on that line
+pub(crate) fn context_clicked_index(ui: &mut Ui, look: &LyricsLook, state: &LyricsState) -> Option<usize> {
+    let LyricsState::Found(found) = state else { return None };
+    let count = visible(&found.lines).count();
+    for i in 0..count {
+        if ui.context_clicked(line_id(look, i)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// karaoke line for Share Lyrics Studio preview using the main player's per-letter wave engine
+#[allow(clippy::too_many_arguments)]
+pub(super) fn share_karaoke_line<'a>(
+    ui: &mut Ui,
+    mem_id: Id,
+    line: &LyricLine,
+    line_end: f64,
+    now_sec: f64,
+    size: f32,
+    bloom_shader: Option<Rc<RuntimeShader>>,
+    high_bloom: bool,
+) -> El<'a> {
+    let dt = ui.dt().clamp(0.0, 0.064);
+    let timed_line: Cow<'_, LyricLine> = if !line.words.is_empty() {
+        Cow::Borrowed(line)
+    } else {
+        let tokens: Vec<String> = line.text.split_whitespace().map(str::to_string).collect();
+        let spans = spread(&tokens, line.time, line_end.max(line.time + 0.4));
+        Cow::Owned(LyricLine::new(line.id, line.time, line.text.clone(), spans, None, None, Some(line_end), None))
+    };
+    let active = now_sec >= line.time - 0.14 && now_sec <= line_end + 0.28;
+    let wave_amp = ui.flag(sub(mem_id, 7), active, 0.24);
+    let mem = ui.memory::<LineMotion>(mem_id);
+    let frame = KaraokeFrame::step(mem, &timed_line, &line.text, now_sec, true, active, wave_amp, dt, true);
+    if mem.busy {
+        ui.keep_moving();
+    }
+    let style = bold(size, Color::WHITE).line_height(1.24).tracking(-0.02);
+    let zoom = 1.0 + 0.025 * wave_amp;
+    div()
+        .w_full()
+        .scale(zoom)
+        .child(sung_words(Cow::Owned(line.text.clone()), Align::Left, style, frame, zoom, bloom_shader, high_bloom, active, None))
+}
+
 // glides the sung line to where the look wants it on the phone's recenter curve, rows below holding back and catching up one after another
 pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: Option<usize>) {
     let rows = match state {

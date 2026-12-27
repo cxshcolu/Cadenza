@@ -320,7 +320,9 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
                 bloom_shader: shell.lyrics_bloom.clone(),
                 edge_fade: square,
             };
-            if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
+            if let Some(idx) = lyrics::context_clicked_index(ui, &look, &shell.lyrics) {
+                super::share_lyrics::ShareLyricsUi::open_from_shell(shell, idx);
+            } else if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
                 shell.seek_to_lyric(t);
             }
             let now = shell.lyrics_clock();
@@ -635,11 +637,7 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
     // auto-hiding cinema bottom dock: Switch to audio pill above title, unobstructed seek bar, and 3-zone horizontal control bar
     if controls_vis > 0.004 {
         let (title, from) = match &shell.current {
-            Some(s) => {
-                let album = s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
-                let artists = s.artist_names();
-                (s.title.clone(), if album.is_empty() { artists } else { format!("{album} - {artists}") })
-            }
+            Some(s) => (s.title.clone(), s.artist_names()),
             None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
         };
         let (position, duration) = (shell.fp_seek_scrub.unwrap_or_else(|| shell.position()), shell.duration());
@@ -761,10 +759,10 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
                     .align_center()
                     .gap(10.0)
                     .child(
-                        row()
+                        col()
                             .id(info_id)
-                            .align_end()
-                            .gap(10.0)
+                            .grow(1.0)
+                            .gap(2.0)
                             .min_w(0.0)
                             .pad(4.0, 8.0, 4.0, 8.0)
                             .margin(-4.0, -8.0, -4.0, -8.0)
@@ -772,7 +770,14 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
                             .bg(Color::WHITE.with_alpha(0.09 * info_lit))
                             .scale(info_press)
                             .child(text(title, bold(title_size, TEXT).tracking(-0.035).lines(1)).min_w(0.0))
-                            .child(text(from, font(13.5, Color::WHITE.with_alpha(0.70)).lines(1)).min_w(0.0).margin(0.0, 0.0, 3.0, 0.0)),
+                            .child(
+                                row()
+                                    .align_center()
+                                    .gap(8.0)
+                                    .min_w(0.0)
+                                    .child(text(from, font(13.0, Color::WHITE.with_alpha(0.68)).lines(1)).min_w(0.0))
+                                    .child_opt(codec_badge(shell)),
+                            ),
                     )
                     .child_if(shell.current.is_some(), || like_heart_button(ui, id("fp-like"), liked, 36.0, 10.0)),
             )
@@ -1072,16 +1077,47 @@ fn draw_mirror(scene: &mut Scene, soft: ImageId, cw: f32, sq: f32, w: f32, h: f3
     scene.image_uv_ramped(soft, Rect::new(x0, sq, cw, h - sq), [1.0, 1.0, 0.0, 0.22], alpha, [fade, None]);
 }
 
+pub(super) fn codec_badge<'a>(shell: &Shell) -> Option<El<'a>> {
+    let stats = shell.player.stats();
+    let decoded = stats.as_ref().map(|s| &s.decoded);
+    let raw = decoded
+        .and_then(|d| d.codec.clone())
+        .or_else(|| shell.stream_meta.as_ref().map(|m| m.codec.clone()))?;
+    let mut label = raw.trim().to_uppercase();
+    if label.is_empty() {
+        return None;
+    }
+    if label == "FLAC"
+        && decoded.is_some_and(|d| d.bit_depth.is_some_and(|b| b > 16) || d.sample_rate.is_some_and(|r| r > 48_000))
+    {
+        label = "HI-RES FLAC".to_string();
+    }
+    let lossless = label.contains("FLAC") || matches!(label.as_str(), "ALAC" | "WAV" | "PCM" | "AIFF");
+    let accent = crate::theme::accent();
+    let (bg, border, fg) = if lossless {
+        (accent.with_alpha(0.22), accent.with_alpha(0.55), accent)
+    } else {
+        (Color::WHITE.with_alpha(0.10), Color::WHITE.with_alpha(0.26), Color::WHITE.with_alpha(0.84))
+    };
+    Some(
+        row()
+            .px(7.0)
+            .py(2.5)
+            .radius(6.0)
+            .no_shrink()
+            .align_center()
+            .bg(bg)
+            .stroke(1.0, border)
+            .child(text(label, bold(9.5, fg).tracking(0.06))),
+    )
+}
+
 // song title, Switch to video pill above it, progress bar with times, and auto-hiding modern transport ([Shuffle] [Prev] [Play] [Next] [Repeat])
 fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis: f32, time: f32) -> El<'a> {
     let song = shell.current.clone();
     let can_video = song.as_ref().is_some_and(|s| s.source.as_deref() != Some("local"));
     let (title, from) = match &song {
-        Some(s) => {
-            let album = s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
-            let artists = s.artist_names();
-            (s.title.clone(), if album.is_empty() { artists } else { format!("{album} - {artists}") })
-        }
+        Some(s) => (s.title.clone(), s.artist_names()),
         None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
     };
     let pad_x = (cw * 0.11).clamp(36.0, 96.0);
@@ -1113,11 +1149,10 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                 .align_center()
                 .gap(10.0)
                 .child(
-                    row()
+                    col()
                         .id(info_id)
                         .grow(1.0)
-                        .align_end()
-                        .gap(10.0)
+                        .gap(3.0)
                         .min_w(0.0)
                         .pad(4.0, 8.0, 4.0, 8.0)
                         .margin(-4.0, -8.0, -4.0, -8.0)
@@ -1125,7 +1160,14 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                         .bg(Color::WHITE.with_alpha(0.09 * info_lit))
                         .scale(info_press)
                         .child(text(title, bold(title_size, TEXT).tracking(-0.045).lines(1)).min_w(0.0))
-                        .child(text(from, font(14.0, Color::WHITE.with_alpha(0.65)).lines(1)).min_w(0.0).margin(0.0, 0.0, title_size * 0.14, 0.0)),
+                        .child(
+                            row()
+                                .align_center()
+                                .gap(8.0)
+                                .min_w(0.0)
+                                .child(text(from, font(13.5, Color::WHITE.with_alpha(0.68)).lines(1)).min_w(0.0))
+                                .child_opt(codec_badge(shell)),
+                        ),
                 )
                 .child_if(song.is_some(), || like_heart_button(ui, id("fp-like"), liked, 38.0, 10.0)),
         )

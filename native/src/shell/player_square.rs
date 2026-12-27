@@ -79,11 +79,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, time: f32) -> El<'a> {
     let can_video = shell.current.as_ref().is_some_and(|s| s.source.as_deref() != Some("local"));
     let (title, from) = match &shell.current {
-        Some(s) => {
-            let album = s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
-            let artists = s.artist_names();
-            (s.title.clone(), if album.is_empty() { artists } else { format!("{artists} — {album}") })
-        }
+        Some(s) => (s.title.clone(), s.artist_names()),
         None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
     };
     let (position, duration) = (shell.fp_seek_scrub.unwrap_or_else(|| shell.position()), shell.duration());
@@ -102,6 +98,9 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, time: 
         let mut pills = row().w_full().justify_center().align_center().gap(8.0).margin(10.0, 0.0, 0.0, 0.0);
         if can_video {
             pills = pills.child(video_mode_pill(shell, ui, time));
+        }
+        if let Some(badge) = super::player::codec_badge(shell) {
+            pills = pills.child(badge);
         }
         if shell.current.is_some() {
             pills = pills.child(super::player::like_heart_button(ui, id("fp-like"), liked, 34.0, 10.0));

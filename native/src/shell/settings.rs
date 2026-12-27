@@ -1345,6 +1345,7 @@ fn render_audio_lab<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
                 ui.keep_moving();
             }
             let quality_label = match shell.settings.audio_quality.as_str() {
+                "lossless" => "Lossless (FLAC)",
                 "high" => "High",
                 "low" => "Low",
                 _ => "Auto",
@@ -1389,7 +1390,7 @@ fn render_audio_lab<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
             col()
                 .w_full()
                 .gap(12.0)
-                .child(page_title("Audio Lab"))
+                .child(page_title("Sound Deck"))
                 .child(d8_card)
                 .child(q_card)
                 .child(eq_card)
@@ -1536,7 +1537,7 @@ fn render_speed_vibe<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
 
     col()
         .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
         .child(page_title("Speed & Vibe"))
         .child(section_title("Vibe presets"))
         .child(grid)
@@ -1552,7 +1553,7 @@ fn render_speed_vibe<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
 
 fn render_transition_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let body = transition_section(shell, ui, dirty);
-    col().w_full().child(back_button(ui, id("alab-back"), "Audio Lab")).child(page_title("Transition")).child(body)
+    col().w_full().child(back_button(ui, id("alab-back"), "Sound Deck")).child(page_title("Transition")).child(body)
 }
 
 fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
@@ -1738,7 +1739,7 @@ fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<
 
     col()
         .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
         .child(page_title("Equalizer"))
         .child(card_group().child(master_row))
         .child(presets_row)
@@ -1836,7 +1837,7 @@ fn render_reverb<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a>
 
     col()
         .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
         .child(page_title("Reverb"))
         .child(card_group().child(master_row))
         .child(presets_row)
@@ -1939,7 +1940,7 @@ fn render_eight_d<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a
 
     col()
         .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
         .child(page_title("8D Audio"))
         .child(card_group().child(master_row))
         .child(card_group().child(orbit_stage).margin(12.0, 0.0, 0.0, 0.0))
@@ -1993,7 +1994,7 @@ fn render_limiter<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a
 
     col()
         .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
         .child(page_title("Peak Limiter & Meters"))
         .child(card_group().child(master_row).child(row_divider()).child(ceil_row))
         .child(section_title("Live Output"))
@@ -2123,42 +2124,148 @@ fn draw_eq_curve(p: &mut Painter<'_>, r: Rect, eq: &crate::audio::eq::EqSettings
 }
 
 fn render_audio_quality<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let opts = [("auto", "Auto"), ("high", "High"), ("low", "Low")];
+    let accent = crate::theme::accent();
+    let opts = [
+        ("lossless", "Lossless", "Bit-perfect FLAC when available, falls back cleanly", "FLAC"),
+        ("high", "High", "Highest bitrate Opus / AAC stream", "OPUS"),
+        ("auto", "Auto", "Adapts to your network connection", "AUTO"),
+        ("low", "Low", "Data-saving stream for slower connections", "SAVER"),
+    ];
     let mut group = card_group();
-    for (idx, (val, title)) in opts.iter().enumerate() {
+    for (idx, (val, title, desc, badge)) in opts.iter().enumerate() {
         let me = id_at("aq-opt", idx);
         if ui.clicked(me) {
             shell.settings.audio_quality = (*val).to_string();
             shell.settings.high_quality_audio = *val != "low";
             *dirty = true;
+            if *val == "lossless" {
+                shell.trigger_lossless_upgrade();
+            }
         }
         let active = shell.settings.audio_quality == *val;
+        let is_lossless = *val == "lossless";
         let h = hover(ui, me);
         if idx > 0 {
             group = group.child(row_divider());
         }
+        let badge_bg = if is_lossless {
+            accent.with_alpha(if active { 0.28 } else { 0.14 })
+        } else {
+            Color::WHITE.with_alpha(if active { 0.14 } else { 0.07 })
+        };
+        let badge_fg = if is_lossless { accent } else { Color::WHITE.with_alpha(0.76) };
         group = group.child(
             row()
                 .id(me)
                 .w_full()
-                .min_h(52.0)
+                .min_h(58.0)
                 .px(16.0)
                 .py(12.0)
                 .gap(12.0)
+                .align_center()
                 .radius(20.0)
-                .bg(Color::WHITE.with_alpha(if active { 0.08 } else { 0.04 * h }))
-                .child(text(*title, bold(14.0, TEXT)).grow(1.0).min_w(0.0))
+                .bg(if active { accent.with_alpha(0.11) } else { Color::WHITE.with_alpha(0.04 * h) })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            row()
+                                .align_center()
+                                .gap(8.0)
+                                .child(text(*title, bold(14.0, TEXT)))
+                                .child(
+                                    row()
+                                        .px(6.5)
+                                        .py(2.0)
+                                        .radius(6.0)
+                                        .bg(badge_bg)
+                                        .stroke(1.0, badge_fg.with_alpha(0.32))
+                                        .child(text(*badge, bold(9.5, badge_fg).tracking(0.05))),
+                                ),
+                        )
+                        .child(text(*desc, font(11.8, TEXT_SECONDARY).lines(1))),
+                )
                 .child(
                     div()
                         .size(18.0, 18.0)
                         .radius(9.0)
-                        .stroke(2.0, if active { Color::WHITE } else { Color::WHITE.with_alpha(0.3) })
+                        .stroke(2.0, if active { accent } else { Color::WHITE.with_alpha(0.3) })
                         .center()
-                        .child_if(active, || div().size(8.0, 8.0).radius(4.0).bg(Color::WHITE)),
+                        .child_if(active, || div().size(8.0, 8.0).radius(4.0).bg(accent)),
                 ),
         );
     }
-    col().w_full().child(back_button(ui, id("alab-back"), "Audio Lab")).child(page_title("Audio Quality")).child(group)
+
+    let studio_only = pref_bool(&shell.settings, &["audioQuality", "studioOnly"], false);
+    let instant_fallback = pref_bool(&shell.settings, &["audioQuality", "instantFallback"], true);
+    let wait_secs = pref_f32(&shell.settings, &["audioQuality", "providerWaitSecs"], 8.0).clamp(4.0, 15.0);
+
+    let (r_studio, f_studio) = toggle_row(ui, id("aq-studio-only"), Some("music"), "Use only studio version", studio_only);
+    let (r_fallback, f_fallback) = toggle_row(ui, id("aq-instant-fb"), Some("sparkles"), "Play standard quality first while lossless loads", instant_fallback);
+    let (r_wait, wait_changed) = slider_row(ui, id("aq-wait-secs"), "Provider wait", format!("{}s", wait_secs.round() as i32), wait_secs, 4.0, 15.0, 1.0);
+
+    if f_studio {
+        set_pref(&mut shell.settings, &["audioQuality", "studioOnly"], json!(!studio_only));
+        *dirty = true;
+    }
+    if f_fallback {
+        set_pref(&mut shell.settings, &["audioQuality", "instantFallback"], json!(!instant_fallback));
+        *dirty = true;
+    }
+    if let Some(v) = wait_changed {
+        set_pref(&mut shell.settings, &["audioQuality", "providerWaitSecs"], json!(v.round() as u64));
+        *dirty = true;
+    }
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let sess_exp = shell.settings.prefs.pointer("/audioQuality/monochromeSessionExpires").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let verified = sess_exp > now_unix + 30
+        && !pref_str(&shell.settings, &["audioQuality", "monochromeSession"], "").trim().is_empty();
+    if ui.clicked(id("aq-verify-lossless")) {
+        shell.open_lossless_check();
+    }
+    let verify_row = row()
+        .w_full()
+        .min_h(56.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .align_center()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Lossless verification", bold(13.5, TEXT)))
+                .child(text(
+                    if verified { "Session active — FLAC ready" } else { "Quick check needed before FLAC streams" },
+                    font(11.8, if verified { Color::hex(0x34d399) } else { TEXT_SECONDARY }).lines(1),
+                )),
+        )
+        .child(action_pill(ui, id("aq-verify-lossless"), if verified { "Re-verify" } else { "Verify" }, false, !verified));
+
+    col()
+        .w_full()
+        .child(back_button(ui, id("alab-back"), "Sound Deck"))
+        .child(page_title("Audio Quality"))
+        .child(section_title("STREAMING TIER"))
+        .child(group)
+        .child(section_title("LOSSLESS OPTIONS"))
+        .child(
+            card_group()
+                .child(verify_row)
+                .child(row_divider())
+                .child(r_studio)
+                .child(row_divider())
+                .child(r_fallback)
+                .child(row_divider())
+                .child(r_wait),
+        )
 }
 
 // playback

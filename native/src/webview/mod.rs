@@ -7,10 +7,11 @@ use winit::window::WindowId;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod imp {
     use super::*;
-    use wry::{Rect, WebView, WebViewBuilder};
+    use wry::{Rect, WebContext, WebView, WebViewBuilder};
 
     pub struct PlatformWebView {
-        pub window: winit::window::Window,
+        pub window: Option<winit::window::Window>,
+        pub _context: Option<WebContext>,
         pub webview: WebView,
     }
 
@@ -38,11 +39,50 @@ mod imp {
                 .build(&window)
                 .map_err(|e| e.to_string())?;
 
-            Ok(Self { window, webview })
+            Ok(Self { window: Some(window), _context: None, webview })
+        }
+
+        /// Embeds a compact top-center notification-style WebView directly inside the main Cadenza window
+        /// using a persistent WebView2 profile so Cloudflare Turnstile verifies cleanly.
+        pub fn open_embedded_banner(
+            parent: &winit::window::Window,
+            url: &str,
+            data_dir: std::path::PathBuf,
+            logical_win_w: f64,
+        ) -> Result<Self, String> {
+            let _ = std::fs::create_dir_all(&data_dir);
+            let mut ctx = WebContext::new(Some(data_dir));
+            let bw = 324.0_f64;
+            let bh = 86.0_f64;
+            let bx = ((logical_win_w - bw) * 0.5).max(12.0);
+            let by = 18.0_f64;
+            let bounds = Rect {
+                position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(bx, by)),
+                size: wry::dpi::Size::Logical(wry::dpi::LogicalSize::new(bw, bh)),
+            };
+            let webview = WebViewBuilder::new_with_web_context(&mut ctx)
+                .with_url(url)
+                .with_bounds(bounds)
+                .with_background_color((17, 19, 26, 255))
+                .build_as_child(parent)
+                .map_err(|e| e.to_string())?;
+
+            Ok(Self { window: None, _context: Some(ctx), webview })
+        }
+
+        pub fn set_banner_position(&self, logical_win_w: f64) {
+            let bw = 324.0_f64;
+            let bh = 86.0_f64;
+            let bx = ((logical_win_w - bw) * 0.5).max(12.0);
+            let by = 18.0_f64;
+            let _ = self.webview.set_bounds(Rect {
+                position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(bx, by)),
+                size: wry::dpi::Size::Logical(wry::dpi::LogicalSize::new(bw, bh)),
+            });
         }
 
         pub fn window_id(&self) -> Option<WindowId> {
-            Some(self.window.id())
+            self.window.as_ref().map(|w| w.id())
         }
 
         pub fn eval(&self, js: &str) -> Result<(), String> {
@@ -92,6 +132,20 @@ impl WebViewHost {
     ) -> Result<Self, String> {
         imp::PlatformWebView::open(event_loop, url, visible, on_message)
             .map(|inner| Self { inner })
+    }
+
+    pub fn open_embedded_banner(
+        parent: &winit::window::Window,
+        url: &str,
+        data_dir: std::path::PathBuf,
+        logical_win_w: f64,
+    ) -> Result<Self, String> {
+        imp::PlatformWebView::open_embedded_banner(parent, url, data_dir, logical_win_w)
+            .map(|inner| Self { inner })
+    }
+
+    pub fn set_banner_position(&self, logical_win_w: f64) {
+        self.inner.set_banner_position(logical_win_w);
     }
 
     pub fn window_id(&self) -> Option<WindowId> {

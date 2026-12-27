@@ -58,7 +58,7 @@ sys-locale = "0.3"
 unicode-normalization = "0.1"
 
 # desktop clipboard, native file dialogs, and OS WebView
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 

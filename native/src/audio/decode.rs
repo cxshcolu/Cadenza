@@ -27,6 +27,8 @@ const NEXT_READY_BYTES: usize = 96 * 1024;
 
 pub(crate) enum Command {
     Load { buffer: Arc<StreamBuffer>, gain: f32, duration: f64 },
+    // seamless mid-song quality upgrade (pre-opened & seeked off-thread so audio never pauses)
+    SwapReady { session: Box<Session>, buffer: Arc<StreamBuffer>, gain: f32, duration: f64, at_secs: f64 },
     // the song to fade into (or follow with no gap) once this one nears its end
     Queue { buffer: Arc<StreamBuffer>, gain: f32, duration: f64 },
     Unqueue,
@@ -35,7 +37,7 @@ pub(crate) enum Command {
 }
 
 // the song being decoded, its demuxer, its decoder and the resampler between its rate and the speaker's
-struct Session {
+pub(crate) struct Session {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track: u32,
@@ -73,6 +75,7 @@ struct Fade {
     out: Vec<f32>,
     inc: Vec<f32>,
     out_ended: bool,
+    is_swap: bool,
 }
 
 struct Decoder {
@@ -141,6 +144,7 @@ impl Decoder {
                         if let Ok(mut slot) = self.shared.decoded.lock() {
                             *slot = session.meta.clone();
                         }
+                        self.shared.decoded_frames.store(0, Ordering::Release);
                         Some(Track { session, buffer, gain, duration, frames: 0 })
                     }
                     // a song skipped while it was still opening goes quietly, or its error would land on the next one
@@ -151,6 +155,44 @@ impl Decoder {
                         None
                     }
                 };
+            }
+            Command::SwapReady { mut session, buffer, gain, duration, at_secs } => {
+                if let Some(cur) = &self.current {
+                    if self.fade.is_none() {
+                        let cur_dur = cur.duration;
+                        let dur_ok = cur_dur <= 0.0 || duration <= 0.0 || (cur_dur - duration).abs() <= 5.5;
+                        if dur_ok {
+                            // Trim any tiny frame overshoot between prep and decoder arrival so both streams are sample-aligned
+                            let flac_frames = (at_secs * self.rate as f64) as u64;
+                            if cur.frames > flac_frames {
+                                let catchup = cur.frames - flac_frames;
+                                if catchup > (self.rate as u64 * 4) {
+                                    return;
+                                }
+                                if !session.skip_output_frames(catchup) {
+                                    return;
+                                }
+                            }
+                            let next = Track {
+                                session: *session,
+                                buffer,
+                                gain,
+                                duration: if duration > 0.0 { duration } else { cur_dur },
+                                frames: cur.frames,
+                            };
+                            let total = (0.10 * self.rate as f64) as u64;
+                            self.fade = Some(Fade {
+                                next,
+                                done: 0,
+                                total: total.max(1),
+                                out: Vec::new(),
+                                inc: Vec::new(),
+                                out_ended: false,
+                                is_swap: true,
+                            });
+                        }
+                    }
+                }
             }
             Command::Queue { buffer, gain, duration } => {
                 if self.fade.is_none() {
@@ -167,14 +209,17 @@ impl Decoder {
                 if self.shared.switch_at.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
                     self.shared.switched.store(true, Ordering::Release);
                 }
-                // a fade in progress is called off, and the next song goes back to waiting
+                // a fade in progress is called off, and the next song goes back to waiting (unless it was a quality swap)
                 if let Some(fade) = self.fade.take() {
-                    self.queued = Some(Queued { buffer: fade.next.buffer, gain: fade.next.gain, duration: fade.next.duration });
+                    if !fade.is_swap {
+                        self.queued = Some(Queued { buffer: fade.next.buffer, gain: fade.next.gain, duration: fade.next.duration });
+                    }
                 }
                 if let Some(track) = &mut self.current {
                     self.ready.clear();
                     track.session.seek(seconds);
                     track.frames = (seconds * self.rate as f64) as u64;
+                    self.shared.decoded_frames.store(track.frames, Ordering::Release);
                     self.flush(seconds);
                     self.shared.decoded_all.store(false, Ordering::Release);
                     self.shared.ended.store(false, Ordering::Release);
@@ -227,7 +272,7 @@ impl Decoder {
             if let Some(next) = self.open_queued() {
                 let total = (fade * self.rate as f64) as u64;
                 self.mark_switch();
-                self.fade = Some(Fade { next, done: 0, total: total.max(1), out: Vec::new(), inc: Vec::new(), out_ended: false });
+                self.fade = Some(Fade { next, done: 0, total: total.max(1), out: Vec::new(), inc: Vec::new(), out_ended: false, is_swap: false });
                 return;
             }
         }
@@ -236,6 +281,7 @@ impl Decoder {
             Some(mut stereo) => {
                 scale(&mut stereo, track.gain);
                 track.frames += (stereo.len() / 2) as u64;
+                self.shared.decoded_frames.store(track.frames, Ordering::Release);
                 spread(&stereo, self.channels, &mut self.ready);
             }
             None => self.finish_current(),
@@ -337,6 +383,9 @@ impl Decoder {
                 if let Ok(mut slot) = self.shared.decoded.lock() {
                     *slot = f.next.session.meta.clone();
                 }
+                if f.is_swap {
+                    self.shared.swap_completed.store(true, Ordering::Release);
+                }
                 self.current = Some(f.next);
             }
         }
@@ -396,7 +445,43 @@ fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
     Ok(Session { format, decoder, track: track_id, meta, resampler, pending: Vec::new(), skip: 0, scratch: Vec::new() })
 }
 
+pub(crate) fn open_session(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
+    open(buffer, out_rate)
+}
+
 impl Session {
+    pub(crate) fn seek_to_verified(&mut self, seconds: f64, out_rate: u32) -> bool {
+        let Some(time) = Time::try_from_secs_f64(seconds.max(0.0)) else { return false };
+        if let Ok(seeked) = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }) {
+            self.skip = seeked.required_ts.get().saturating_sub(seeked.actual_ts.get()) as u64;
+            self.decoder.reset();
+            self.pending.clear();
+            if let Some(r) = &mut self.resampler {
+                r.reset();
+            }
+            return true;
+        }
+        // Fallback for FLAC streams without a seektable: decode-advance to exact frame so it NEVER restarts at 0:00
+        let want_frames = (seconds.max(0.0) * out_rate as f64) as u64;
+        self.skip_output_frames(want_frames)
+    }
+
+    pub(crate) fn skip_output_frames(&mut self, mut remaining: u64) -> bool {
+        while remaining > 0 {
+            let Some(stereo) = self.next_stereo() else { return false };
+            let got = (stereo.len() / 2) as u64;
+            if got >= remaining {
+                let keep_from = (remaining as usize) * 2;
+                if keep_from < stereo.len() {
+                    self.pending.splice(0..0, stereo[keep_from..].iter().copied());
+                }
+                return true;
+            }
+            remaining -= got;
+        }
+        true
+    }
+
     fn seek(&mut self, seconds: f64) {
         let Some(time) = Time::try_from_secs_f64(seconds.max(0.0)) else { return };
         if let Ok(seeked) = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) }) {
@@ -491,4 +576,23 @@ fn spread(stereo: &[f32], channels: usize, out: &mut Vec<f32>) {
             }
         }
     }
+}
+
+pub(crate) fn decode_slice_i16(path: &std::path::Path, start_secs: f64, duration_secs: f64, out_rate: u32) -> Option<Vec<i16>> {
+    let buffer = StreamBuffer::from_file(path.to_path_buf())?;
+    let mut session = open(buffer, out_rate).ok()?;
+    session.seek(start_secs.max(0.0));
+    let target_samples = ((duration_secs.max(0.5) * out_rate as f64) as usize) * 2;
+    let mut out = Vec::with_capacity(target_samples);
+    while out.len() < target_samples {
+        let Some(chunk) = session.next_stereo() else { break };
+        for s in chunk {
+            if out.len() >= target_samples {
+                break;
+            }
+            let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            out.push(clamped);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }

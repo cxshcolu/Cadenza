@@ -53,7 +53,9 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         PaneTab::Queue => queue(shell, ui, scene.scale(), liquid),
         PaneTab::Lyrics => {
             let look = pane_lyrics(shell);
-            if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
+            if let Some(idx) = lyrics::context_clicked_index(ui, &look, &shell.lyrics) {
+                super::share_lyrics::ShareLyricsUi::open_from_shell(shell, idx);
+            } else if let Some(t) = lyrics::clicked_time(ui, &look, &shell.lyrics) {
                 shell.seek_to_lyric(t);
             }
             let now = shell.lyrics_clock();

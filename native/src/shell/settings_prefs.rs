@@ -44,7 +44,7 @@ impl Category {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::AudioLab => "Audio Lab",
+            Self::AudioLab => "Sound Deck",
             Self::Playback => "Playback",
             Self::NowPlaying => "Now playing",
             Self::Behavior => "App behaviour",
@@ -113,11 +113,11 @@ pub(crate) struct SearchEntry {
 
 pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Keyboard shortcuts", keywords: "hotkeys keybinds spacebar fullscreen seek volume mute shortcuts", cat: Category::Behavior, sub: None },
-    SearchEntry { title: "Speed & Vibe", keywords: "slowed reverb nightcore daycore sped up pitch tempo speed audio lab", cat: Category::AudioLab, sub: Some("speed") },
+    SearchEntry { title: "Speed & Vibe", keywords: "slowed reverb nightcore daycore sped up pitch tempo speed sound deck audio lab", cat: Category::AudioLab, sub: Some("speed") },
     SearchEntry { title: "Equalizer", keywords: "eq bands presets preamp", cat: Category::AudioLab, sub: Some("eq") },
-    SearchEntry { title: "Reverb", keywords: "echo room hall cathedral plate space fx audio lab", cat: Category::AudioLab, sub: Some("reverb") },
-    SearchEntry { title: "8D Audio", keywords: "panning spatial rotate surround headphones fx audio lab", cat: Category::AudioLab, sub: Some("8d") },
-    SearchEntry { title: "Peak Limiter", keywords: "limiter ceiling clip protection meters spectrum audio lab", cat: Category::AudioLab, sub: Some("limiter") },
+    SearchEntry { title: "Reverb", keywords: "echo room hall cathedral plate space fx sound deck audio lab", cat: Category::AudioLab, sub: Some("reverb") },
+    SearchEntry { title: "8D Audio", keywords: "panning spatial rotate surround headphones fx sound deck audio lab", cat: Category::AudioLab, sub: Some("8d") },
+    SearchEntry { title: "Peak Limiter", keywords: "limiter ceiling clip protection meters spectrum sound deck audio lab", cat: Category::AudioLab, sub: Some("limiter") },
     SearchEntry { title: "Audio Quality", keywords: "bitrate auto high low stream", cat: Category::AudioLab, sub: Some("quality") },
     SearchEntry { title: "Even out songs", keywords: "normalize loudness volume", cat: Category::Playback, sub: None },
     SearchEntry { title: "Pause when muted", keywords: "mute pause", cat: Category::Playback, sub: None },
@@ -126,7 +126,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Skip silence", keywords: "trim quiet", cat: Category::Playback, sub: None },
     SearchEntry { title: "Autoplay", keywords: "endless radio infinite continue", cat: Category::Playback, sub: None },
     SearchEntry { title: "SoundCloud fallback", keywords: "soundcloud fallback backup stream rate limit", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Crossfade", keywords: "transition gapless fade blend mix audio lab", cat: Category::AudioLab, sub: Some("transition") },
+    SearchEntry { title: "Crossfade", keywords: "transition gapless fade blend mix sound deck audio lab", cat: Category::AudioLab, sub: Some("transition") },
     SearchEntry { title: "Lyrics source", keywords: "provider auto apple musixmatch lrclib", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Player style", keywords: "square cover edge full player look lyrics fade", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Discord", keywords: "rich presence status rpc", cat: Category::Integrations, sub: Some("discord") },
