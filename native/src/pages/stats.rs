@@ -61,16 +61,17 @@ pub fn view<'a>(
         "0m".to_string()
     };
 
+    let _ = local_count;
     // 1. Hero KPI strip (4 glass/slate metric cards)
     let kpis: [(&str, String, &str, &'static str); 4] = [
         ("TOTAL PLAYS", recap.plays.to_string(), recap.month_label.as_str(), "play"),
         ("TIME LISTENED", time_val, "Active playback", "clock"),
         ("AVG PER TRACK", avg_mins, "Session pace", "chart"),
         (
-            "LIBRARY SIZE",
-            format!("{}", snap.liked_songs.len() + local_count),
-            "Liked & local tracks",
-            "library",
+            "LIKED SONGS",
+            format!("{}", snap.liked_songs.len()),
+            "Saved favorites",
+            "heart",
         ),
     ];
 
@@ -165,6 +166,33 @@ pub fn view<'a>(
             .w_full()
             .h(6.0);
 
+            let artist_thumb = recap
+                .top_songs
+                .iter()
+                .map(|e| &e.song)
+                .chain(snap.liked_songs.iter())
+                .find(|s| {
+                    s.artists.iter().any(|ar| {
+                        ar.name.eq_ignore_ascii_case(&artist.name)
+                            || (artist.id.is_some() && ar.id == artist.id)
+                    })
+                })
+                .map(|s| s.thumbnail.as_str())
+                .filter(|t| !t.is_empty());
+            let avatar_img = artist_thumb.and_then(|u| covers.get(u, 30.0, 30.0));
+            let initial = artist.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "♪".into());
+            let avatar = div()
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .bg(SURFACE_ELEVATED)
+                .stroke(1.0, Color::WHITE.with_alpha(if is_top { 0.35 } else { 0.14 }))
+                .no_shrink()
+                .clip()
+                .child(match avatar_img {
+                    Some(img) => image(img).size(30.0, 30.0),
+                    None => row().w_full().h_full().center().child(text(initial, bold(12.0, TEXT_SECONDARY))),
+                });
+
             artists_panel = artists_panel.child(
                 col()
                     .id(me)
@@ -187,6 +215,7 @@ pub fn view<'a>(
                                     .bg(if is_top { acc.with_alpha(0.22) } else { Color::WHITE.with_alpha(0.06) })
                                     .child(text(format!("{}", i + 1), bold(11.5, if is_top { acc } else { TEXT_SECONDARY }))),
                             )
+                            .child(avatar)
                             .child(text_raw(artist.name.as_str(), bold(14.0, TEXT).lines(1)).grow(1.0).min_w(0.0))
                             .child(text(format!("{} plays", artist.plays), font(12.0, TEXT_SECONDARY)).no_shrink()),
                     )
