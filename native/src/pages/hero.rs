@@ -437,44 +437,22 @@ impl Hero {
 
     pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, _playing: bool, _scroll_p: f32, now: f32) -> HeroAction {
         if ui.clicked(id("home-spot-play")) {
-            let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
-            let queue = self.build_flow_queue(cur_id, now);
-            if !queue.is_empty() {
-                let msg = format!("Flow · {} · {}", self.flow_source.label(), self.flow_mood.label());
-                return HeroAction::StartFlow(queue, msg);
+            if current.is_some() {
+                return HeroAction::TogglePlay;
             }
             if let Some(item) = self.spotlights.first() {
                 return HeroAction::Play(item.song.clone());
             }
+            let queue = self.build_flow_queue("", now);
+            if !queue.is_empty() {
+                return HeroAction::StartFlow(queue, "Playing Shuffle Mix".into());
+            }
         }
-        if ui.clicked(id("home-shuffle-mix")) || ui.clicked(id("flow-vibe-done")) {
-            self.vibe_open = !self.vibe_open;
-            return HeroAction::None;
-        }
-        if self.vibe_open {
-            for (i, src) in FlowSource::ALL.into_iter().enumerate() {
-                if ui.clicked(id_at("flow-src", i)) {
-                    self.flow_source = src;
-                }
-            }
-            for (i, mood) in FlowMood::ALL.into_iter().enumerate() {
-                if ui.clicked(id_at("flow-mood", i)) {
-                    self.flow_mood = mood;
-                }
-            }
-            for (i, fresh) in FlowFreshness::ALL.into_iter().enumerate() {
-                if ui.clicked(id_at("flow-fresh", i)) {
-                    self.flow_freshness = fresh;
-                }
-            }
-            if ui.clicked(id("flow-vibe-apply")) {
-                self.vibe_open = false;
-                let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
-                let queue = self.build_flow_queue(cur_id, now);
-                if !queue.is_empty() {
-                    let msg = format!("Flow · {} · {}", self.flow_source.label(), self.flow_mood.label());
-                    return HeroAction::StartFlow(queue, msg);
-                }
+        if ui.clicked(id("home-shuffle-mix")) {
+            let cur_id = current.map(|c| c.id.as_str()).unwrap_or("");
+            let queue = self.build_flow_queue(cur_id, now);
+            if !queue.is_empty() {
+                return HeroAction::StartFlow(queue, "Playing Shuffle Mix".into());
             }
         }
         for (i, song) in self.quick_picks.iter().enumerate() {
@@ -647,85 +625,108 @@ impl Hero {
                 .child(icon("cadenza", 96.0, logo_col.with_alpha(0.88 + 0.12 * raw_energy)))
         };
 
+        let resume_song = current.or_else(|| self.spotlights.first().map(|s| &s.song));
+        let is_playing_resume = current.is_some() && playing;
+        let resume_cover = resume_song
+            .filter(|s| !s.thumbnail.is_empty())
+            .and_then(|s| covers.get(&s.thumbnail, 108.0, 108.0));
+
         let play_id = id("home-spot-play");
         let ph = hover(ui, play_id);
         let ps = bounce(ui, play_id, 1.03, 0.95);
         let play_btn = row()
             .id(play_id)
             .h(if mobile { 38.0 } else { 42.0 })
-            .px(if mobile { 18.0 } else { 24.0 })
+            .px(if mobile { 18.0 } else { 22.0 })
             .gap(8.0)
-            .radius(11.0)
+            .radius(12.0)
             .align_center()
             .no_shrink()
             .bg(acc.lerp(Color::WHITE, 0.12 * ph))
             .scale(ps)
-            .child(icon("play", 13.5, BG))
-            .child(text("Play Flow", bold(if mobile { 13.5 } else { 14.0 }, BG)));
+            .child(icon(if is_playing_resume { "pause" } else { "play" }, 13.5, BG))
+            .child(text(
+                if is_playing_resume { "Pause" } else if resume_song.is_some() { "Resume" } else { "Play Mix" },
+                bold(if mobile { 13.5 } else { 14.0 }, BG),
+            ));
 
         let mix_id = id("home-shuffle-mix");
         let mix_h = hover(ui, mix_id);
         let mix_s = bounce(ui, mix_id, 1.03, 0.96);
         let mut mix_btn = row()
             .id(mix_id)
-            .h(if mobile { 38.0 } else { 42.0 })
-            .px(if mobile { 14.0 } else { 18.0 })
+            .h(if mobile { 34.0 } else { 36.0 })
+            .px(14.0)
             .gap(7.0)
             .radius(11.0)
             .align_center()
             .no_shrink()
-            .bg(if self.vibe_open {
-                acc.with_alpha(0.22)
-            } else if lg {
-                Color::WHITE.with_alpha(0.10 + 0.08 * mix_h)
-            } else {
-                SURFACE.lerp(Color::WHITE, 0.08 + 0.08 * mix_h)
-            })
-            .stroke(
-                1.0,
-                if self.vibe_open {
-                    acc.with_alpha(0.65)
-                } else if lg {
-                    crate::theme::liquid_rim()
-                } else {
-                    Color::WHITE.with_alpha(0.10)
-                },
-            )
+            .bg(acc.with_alpha(0.14 + 0.08 * mix_h))
+            .stroke(1.0, acc.with_alpha(0.36 + 0.20 * mix_h))
             .scale(mix_s)
-            .child(icon("sparkles", 14.0, if self.vibe_open { acc } else { TEXT }))
-            .child(text(if mobile { "Vibe" } else { "Switch Vibe" }, bold(13.5, if self.vibe_open { acc } else { TEXT })));
-        if lg && !self.vibe_open {
-            mix_btn = mix_btn.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat());
+            .child(icon("shuffle", 13.5, acc))
+            .child(text("Shuffle Mix", bold(12.5, acc)));
+        if lg {
+            mix_btn = mix_btn.glass(crate::theme::liquid_blur() * 0.6, crate::theme::liquid_sat());
         }
 
-        let flow_desc = if mobile {
-            format!("{} · {}", self.flow_source.label(), self.flow_mood.label())
+        let cover_box = if let Some(tex) = resume_cover {
+            div()
+                .size(if mobile { 78.0 } else { 112.0 }, if mobile { 78.0 } else { 112.0 })
+                .radius(14.0)
+                .clip()
+                .no_shrink()
+                .shadow(10.0, 24.0, Color::BLACK.with_alpha(0.42))
+                .child(crate::ui::image(tex).w_full().h_full().radius(14.0))
         } else {
-            format!(
-                "Endless music tuned to your taste · {} · {}",
-                self.flow_source.label(),
-                self.flow_mood.label()
-            )
+            row()
+                .size(if mobile { 78.0 } else { 112.0 }, if mobile { 78.0 } else { 112.0 })
+                .radius(14.0)
+                .center()
+                .no_shrink()
+                .bg(acc.with_alpha(0.16))
+                .child(icon("cadenza", 34.0, acc))
         };
-        let title_size = if mobile { 28.0 } else { 42.0 };
-        let left_stage = col()
+
+        let eyebrow = if is_playing_resume { "NOW PLAYING" } else { "CONTINUE LISTENING" };
+        let hero_title = resume_song.map(|s| s.title.clone()).unwrap_or_else(|| "Jump into your mix".to_string());
+        let hero_sub = resume_song
+            .map(|s| s.artist_names())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| "Start listening to personalize Cadenza".to_string());
+
+        let left_stage = row()
             .w_full()
             .h_full()
-            .justify_center()
-            .gap(if mobile { 6.0 } else { 10.0 })
+            .align_center()
+            .gap(if mobile { 14.0 } else { 22.0 })
             .pad(
-                if mobile { 14.0 } else { 24.0 },
+                if mobile { 14.0 } else { 20.0 },
                 if mobile { 16.0 } else { 28.0 },
-                if mobile { 14.0 } else { 24.0 },
-                if mobile { 18.0 } else { 32.0 },
+                if mobile { 14.0 } else { 20.0 },
+                if mobile { 16.0 } else { 24.0 },
             )
-            .child(text("Flow", bold(title_size, TEXT).tracking(-0.045).line_height(1.0)))
-            .child(text(flow_desc, font(if mobile { 12.5 } else { 13.5 }, TEXT_SECONDARY).lines(1)).max_w(440.0))
-            .child(row().gap(10.0).align_center().margin(if mobile { 6.0 } else { 8.0 }, 0.0, 0.0, 0.0).child(play_btn).child(mix_btn));
+            .child(cover_box)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(if mobile { 4.0 } else { 6.0 })
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .align_center()
+                            .child(icon("cadenza", 12.0, acc))
+                            .child(text(eyebrow, bold(10.5, acc).tracking(0.10))),
+                    )
+                    .child(text(hero_title, bold(if mobile { 20.0 } else { 28.0 }, TEXT).tracking(-0.03).lines(1)).max_w(460.0))
+                    .child(text(hero_sub, font(if mobile { 12.5 } else { 14.0 }, TEXT_SECONDARY).lines(1)).max_w(440.0))
+                    .child(row().gap(10.0).align_center().margin(6.0, 0.0, 0.0, 0.0).child(play_btn)),
+            );
 
         let mut banner_card = div()
             .w_full()
-            .h(card_h)
+            .h(if mobile { 132.0 } else { 164.0 })
             .radius(20.0)
             .clip()
             .shadow(14.0, 36.0, Color::BLACK.with_alpha(0.36))
@@ -736,88 +737,17 @@ impl Hero {
             banner_card = banner_card.glass(crate::theme::liquid_blur() * 0.6, crate::theme::liquid_sat());
         }
 
-        // Greeting header cleanly ABOVE the Flow card so it never truncates or crowds the banner
+        // Greeting header with Shuffle Mix pill on the right
         let greeting_header = row()
             .w_full()
             .align_center()
+            .justify_between()
+            .gap(12.0)
             .margin(0.0, 0.0, 12.0, 2.0)
-            .child(text(self.greeting.clone(), bold(if mobile { 21.0 } else { 24.0 }, TEXT).tracking(-0.03).lines(2)));
+            .child(text(self.greeting.clone(), bold(if mobile { 21.0 } else { 24.0 }, TEXT).tracking(-0.03).lines(2)))
+            .child(mix_btn);
 
-        // Expandable Switch Vibe settings panel for Flow recommendations
-        let vibe_panel = self.vibe_open.then(|| {
-            let chip = |ui: &mut Ui, me: crate::ui::Id, label: &'static str, active: bool| {
-                let h = hover(ui, me);
-                row()
-                    .id(me)
-                    .h(30.0)
-                    .px(11.0)
-                    .radius(9.0)
-                    .center()
-                    .no_shrink()
-                    .bg(if active { acc } else { Color::WHITE.with_alpha(0.07 + 0.07 * h) })
-                    .child(text(label, bold(12.0, if active { BG } else { TEXT_SECONDARY.lerp(TEXT, h) })))
-            };
-            let mut src_row = row().w_full().wrap().gap(6.0);
-            for (i, src) in FlowSource::ALL.into_iter().enumerate() {
-                src_row = src_row.child(chip(ui, id_at("flow-src", i), src.label(), self.flow_source == src));
-            }
-            let mut mood_row = row().w_full().wrap().gap(6.0);
-            for (i, mood) in FlowMood::ALL.into_iter().enumerate() {
-                mood_row = mood_row.child(chip(ui, id_at("flow-mood", i), mood.label(), self.flow_mood == mood));
-            }
-            let mut fresh_row = row().w_full().wrap().gap(6.0);
-            for (i, fresh) in FlowFreshness::ALL.into_iter().enumerate() {
-                fresh_row = fresh_row.child(chip(ui, id_at("flow-fresh", i), fresh.label(), self.flow_freshness == fresh));
-            }
-            let apply_h = hover(ui, id("flow-vibe-apply"));
-            let mut card = col()
-                .w_full()
-                .p(16.0)
-                .gap(10.0)
-                .radius(18.0)
-                .margin(10.0, 0.0, 0.0, 0.0)
-                .bg(if lg { Color::hex(0x131722).with_alpha(0.76) } else { SURFACE.with_alpha(0.95) })
-                .stroke(1.0, if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.10) })
-                .child(text("SOURCE", bold(10.5, TEXT_SECONDARY).tracking(0.08)))
-                .child(src_row)
-                .child(text("MOOD & GENRE", bold(10.5, TEXT_SECONDARY).tracking(0.08)).margin(2.0, 0.0, 0.0, 0.0))
-                .child(mood_row)
-                .child(text("DISCOVERY BALANCE", bold(10.5, TEXT_SECONDARY).tracking(0.08)).margin(2.0, 0.0, 0.0, 0.0))
-                .child(fresh_row)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .align_center()
-                        .margin(4.0, 0.0, 0.0, 0.0)
-                        .child(
-                            row()
-                                .id(id("flow-vibe-done"))
-                                .h(34.0)
-                                .px(14.0)
-                                .radius(10.0)
-                                .center()
-                                .bg(Color::WHITE.with_alpha(0.07))
-                                .child(text("Close", bold(12.5, TEXT_SECONDARY))),
-                        )
-                        .child(
-                            row()
-                                .id(id("flow-vibe-apply"))
-                                .h(34.0)
-                                .px(16.0)
-                                .gap(6.0)
-                                .radius(10.0)
-                                .center()
-                                .bg(acc.lerp(Color::WHITE, 0.10 * apply_h))
-                                .child(icon("play", 11.5, BG))
-                                .child(text("Play This Vibe", bold(12.5, BG))),
-                        ),
-                );
-            if lg {
-                card = card.glass(crate::theme::liquid_blur().min(16.0), crate::theme::liquid_sat()).clip();
-            }
-            card
-        });
+        let vibe_panel: Option<El<'a>> = None;
 
         col()
             .w_full()

@@ -94,12 +94,35 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let custom_out = super::play_on::picked_output(shell).is_some();
     let out_open = shell.sheet.is_open() && shell.sheet.anchor_is(id("pill-output"));
+    let remote_dev = shell.connect_remote_name();
+    let output_btn = if let Some(dev_name) = remote_dev {
+        let me = id("pill-output");
+        let h = hover(ui, me);
+        let press = bounce(ui, me, 1.0, 0.94);
+        let bg = if out_open { crate::theme::accent() } else { Color::WHITE.with_alpha(0.11 * h) };
+        let fg = if out_open { Color::hex(0x0d0f14) } else { crate::theme::accent() };
+        let label_fg = if out_open { Color::hex(0x0d0f14) } else { Color::WHITE.with_alpha(0.84 + 0.16 * h) };
+        row()
+            .id(me)
+            .h(button)
+            .gap(6.0)
+            .px(9.0)
+            .radius(10.0)
+            .align_center()
+            .no_shrink()
+            .bg(bg)
+            .scale(press)
+            .child(icon("phone", 13.5, fg))
+            .child(div().max_w(108.0).min_w(0.0).child(text(dev_name, font(11.5, label_fg).lines(1))))
+    } else {
+        mode_button(ui, id("pill-output"), "swap", button, custom_out, out_open)
+    };
     let modes = row()
         .gap(3.0)
         .no_shrink()
         .child_opt(pill_like)
         .child_opt(vol_ctrl)
-        .child(mode_button(ui, id("pill-output"), "swap", button, custom_out, out_open))
+        .child(output_btn)
         .child(mode_button(ui, id("pill-mini"), "winRestore", button, shell.mini_player, false))
         .child(mode_button(ui, id("pill-shuffle"), "shuffle", button, shell.shuffle, false))
         .child(mode_button(ui, id("pill-repeat"), "repeat", button, shell.repeat, false))

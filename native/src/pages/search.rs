@@ -262,8 +262,21 @@ impl SearchPage {
         let usable = (frame.width - frame.content_x - frame.gutter).max(280.0);
         let wide = usable > 760.0;
         let left_w = if wide { (usable * 0.56).min(660.0) } else { usable };
-        let title = text("Search", bold(if mobile { 28.0 } else { 38.0 }, TEXT).tracking(-0.04))
-            .margin(0.0, 0.0, if mobile { 10.0 } else { 16.0 }, 0.0);
+        let title = row()
+            .w_full()
+            .align_center()
+            .justify_between()
+            .margin(0.0, 0.0, if mobile { 10.0 } else { 16.0 }, 0.0)
+            .child(text("Search", bold(if mobile { 28.0 } else { 38.0 }, TEXT).tracking(-0.04)))
+            .child(
+                row()
+                    .size(36.0, 36.0)
+                    .radius(11.0)
+                    .center()
+                    .bg(crate::theme::accent().with_alpha(0.14))
+                    .stroke(1.0, crate::theme::accent().with_alpha(0.32))
+                    .child(icon("cadenza", 18.0, crate::theme::accent())),
+            );
         let mut left = col().w(left_w).no_shrink().child(title).child(div().w(FIELD_W.min(left_w)).no_shrink().child(field));
         let mode_fade = fade_progress(ui, this.mode_at, 0.22);
         let right;
@@ -272,7 +285,7 @@ impl SearchPage {
             left = left.child(history_list(ui, history, false).opacity(mode_fade).offset(0.0, 6.0 * (1.0 - mode_fade)).margin(22.0, 0.0, 0.0, 0.0));
             // clear the floating top-center now-playing pill so "Moods & moments" is never clipped
             right = Some(
-                this.categories(ui, &mut actions)
+                this.categories(ui, covers, library, &mut actions)
                     .opacity(cats_fade)
                     .offset(0.0, 8.0 * (1.0 - cats_fade))
                     .margin(if wide { 86.0 } else { 18.0 }, 0.0, 0.0, 0.0),
@@ -398,30 +411,32 @@ impl SearchPage {
             let press = bounce(ui, me, 1.02, 0.96);
             let mut chip_el = row()
                 .id(me)
-                .h(34.0)
-                .px(15.0)
-                .radius(9.0)
+                .h(36.0)
+                .px(14.0)
+                .gap(7.0)
+                .radius(12.0)
                 .center()
                 .no_shrink()
                 .bg(if on {
-                    accent
+                    accent.with_alpha(0.22)
                 } else if liquid {
-                    Color::WHITE.with_alpha(0.07 + 0.09 * lit)
+                    Color::WHITE.with_alpha(0.06 + 0.08 * lit)
                 } else {
                     CHIP_GREY.lerp(Color::hex(0x242a38), lit)
                 })
                 .stroke(
-                    if liquid && !on { 1.1 } else { 1.0 },
+                    if on { 1.2 } else { 1.0 },
                     if on {
-                        Color::TRANSPARENT
+                        accent.with_alpha(0.76)
                     } else if liquid {
-                        Color::WHITE.with_alpha(0.22 + 0.16 * lit)
+                        Color::WHITE.with_alpha(0.18 + 0.14 * lit)
                     } else {
-                        Color::WHITE.with_alpha(0.07 + 0.07 * lit)
+                        Color::WHITE.with_alpha(0.08 + 0.08 * lit)
                     },
                 )
                 .scale(press)
-                .child(text(*label, bold(13.0, if on { crate::theme::BG } else { TEXT })));
+                .child_if(on, || div().size(6.0, 6.0).radius(3.0).bg(accent))
+                .child(text(*label, bold(13.0, if on { TEXT } else { TEXT_SECONDARY.lerp(TEXT, lit) })));
             if liquid && !on {
                 chip_el = chip_el.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
             }
@@ -433,7 +448,25 @@ impl SearchPage {
         })
         .absolute(Some(0.0), Some(0.0), Some(0.0), None)
         .w(56.0);
-        div().w(width).h(34.0).clip().child(strip).child(fade)
+        let divider = paint(|p: &mut Painter<'_>, r: Rect| {
+            p.scene.fill(
+                r,
+                0.0,
+                Fill::Linear {
+                    from: (r.x, r.y),
+                    to: (r.right(), r.y),
+                    start: Color::WHITE.with_alpha(0.03),
+                    end: Color::WHITE.with_alpha(0.16),
+                },
+            );
+        })
+        .w(width)
+        .h(1.0);
+        col()
+            .w(width)
+            .gap(10.0)
+            .child(div().w(width).h(36.0).clip().child(strip).child(fade))
+            .child(divider)
     }
 
     fn side_panel<'a>(&'a self, ui: &mut Ui, history: &'a [String]) -> El<'a> {
@@ -575,28 +608,82 @@ impl SearchPage {
         block.margin(0.0, 0.0, 8.0, 0.0)
     }
 
-    // moods as vibrant visual cards (2-col, 6 default) and genres as a compact 3-col jewel-tinted grid (9 default), each with Show all
-    fn categories<'a>(&self, ui: &mut Ui, actions: &mut Vec<SearchAction>) -> El<'a> {
+    // Taste-rotated Moods & Genres cards with real song covers from the user's library + Cadenza logo badge
+    fn categories<'a>(
+        &self,
+        ui: &mut Ui,
+        covers: &mut Covers<'_>,
+        library: Option<&LibrarySnapshot>,
+        actions: &mut Vec<SearchAction>,
+    ) -> El<'a> {
         let Some(Ok(sections)) = &self.moods else {
             let line = if matches!(self.moods, Some(Err(_))) { "Couldn't load the categories." } else { "" };
             return col().child(text(line, font(14.0, TEXT_SECONDARY)));
         };
+
+        // Collect user's taste corpus & covers for dynamic rotation and card artwork
+        let mut corpus = String::new();
+        let mut cover_pool: Vec<(String, String)> = Vec::new();
+        if let Some(lib) = library {
+            for s in lib.recent_songs.iter().take(25).chain(lib.liked_songs.iter().take(40)) {
+                let hay = format!("{} {}", s.title, s.artist_names()).to_lowercase();
+                corpus.push_str(&hay);
+                corpus.push(' ');
+                if !s.thumbnail.is_empty() && !cover_pool.iter().any(|(_, u)| u == &s.thumbnail) {
+                    cover_pool.push((hay, s.thumbnail.clone()));
+                }
+            }
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day_seed = (secs / 86_400) as usize;
+        let hour = ((secs % 86_400) / 3600) as usize;
+
         let mut grid = col().w_full().gap(28.0);
         let mut n = 0usize;
         for (sec_idx, section) in sections.iter().take(3).enumerate() {
             let is_moods = sec_idx == 0;
-            let cols = if is_moods { 2 } else { 3 };
-            let default_limit = if is_moods { 6 } else { 9 };
+            let cols = 2;
+            let default_limit = if is_moods { 6 } else { 8 };
             let expanded = self.expanded_sections[sec_idx];
             let total = section.items.len();
             let shown = if expanded { total } else { total.min(default_limit) };
+
+            // Score & rotate items dynamically based on listening taste + time of day + daily seed
+            let mut order: Vec<(usize, f32)> = section
+                .items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let t = item.title.to_lowercase();
+                    let mut score = 0.0f32;
+                    for tok in t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3) {
+                        if corpus.contains(tok) {
+                            score += 18.0;
+                        }
+                    }
+                    if is_moods {
+                        if !(6..21).contains(&hour) && (t.contains("chill") || t.contains("sleep") || t.contains("night") || t.contains("sad")) {
+                            score += 16.0;
+                        } else if (6..12).contains(&hour) && (t.contains("feel") || t.contains("focus") || t.contains("energ")) {
+                            score += 14.0;
+                        }
+                    }
+                    score += ((day_seed.wrapping_mul(31) + idx.wrapping_mul(17) + sec_idx * 7) % 13) as f32 * 0.5;
+                    (idx, score)
+                })
+                .collect();
+            order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let ordered_items: Vec<&_> = order.into_iter().take(shown).map(|(i, _)| &section.items[i]).collect();
 
             let mut header = row()
                 .w_full()
                 .align_center()
                 .justify_between()
                 .margin(0.0, 0.0, 2.0, 2.0)
-                .child(text(section.title.clone(), bold(17.0, TEXT).tracking(-0.02)));
+                .child(text(section.title.clone(), bold(17.5, TEXT).tracking(-0.02)));
             if total > default_limit {
                 let toggle_id = id_at("search-sec-toggle", sec_idx);
                 let th = hover(ui, toggle_id);
@@ -610,18 +697,20 @@ impl SearchPage {
                         .id(toggle_id)
                         .px(11.0)
                         .py(5.0)
-                        .radius(8.0)
+                        .radius(9.0)
                         .bg(Color::WHITE.with_alpha(0.06 + 0.08 * th))
-                        .stroke(1.0, Color::WHITE.with_alpha(0.08 + 0.08 * th))
+                        .stroke(1.0, Color::WHITE.with_alpha(0.10 + 0.08 * th))
                         .child(text(label, bold(11.5, TEXT_SECONDARY.lerp(TEXT, th)))),
                 );
             }
 
-            let mut rows = col().w_full().gap(if is_moods { 12.0 } else { 10.0 }).child(header);
-            for chunk in section.items[..shown].chunks(cols) {
-                let mut r = row().w_full().gap(if is_moods { 12.0 } else { 10.0 });
+            let tag = if is_moods { "MOOD" } else { "GENRE" };
+            let mut rows = col().w_full().gap(11.0).child(header);
+            for chunk in ordered_items.chunks(cols) {
+                let mut r = row().w_full().gap(11.0);
                 for item in chunk {
                     let me = id_at("search-mood", n);
+                    let card_idx = n;
                     n += 1;
                     let color = item.stripe_color.map(|c| Color::hex((c & 0xff_ffff) as u32)).unwrap_or(CARD_GREY);
                     if ui.clicked(me) {
@@ -634,85 +723,88 @@ impl SearchPage {
                     }
                     let lit = hover(ui, me);
                     let press = bounce(ui, me, 1.02, 0.97);
-                    let card = if is_moods {
-                        // vibrant jewel-tone gradient card with Cadenza concentric arc watermark
-                        let rich_start = Color::rgba(
-                            (color.r * 0.88).clamp(0.0, 1.0),
-                            (color.g * 0.88).clamp(0.0, 1.0),
-                            (color.b * 0.88).clamp(0.0, 1.0),
-                            1.0,
-                        );
-                        let rich_end = Color::rgba(color.r * 0.34, color.g * 0.34, color.b * 0.34, 1.0);
+                    let rich_start = Color::rgba(
+                        (color.r * 0.78).clamp(0.0, 1.0),
+                        (color.g * 0.78).clamp(0.0, 1.0),
+                        (color.b * 0.78).clamp(0.0, 1.0),
+                        1.0,
+                    );
+                    let rich_end = Color::rgba(color.r * 0.26, color.g * 0.26, color.b * 0.26, 1.0);
+
+                    // Pick a matching real song cover from user's taste pool (or cycle through their library covers)
+                    let title_l = item.title.to_lowercase();
+                    let cover_url = cover_pool
+                        .iter()
+                        .find(|(hay, _)| title_l.split_whitespace().any(|w| w.len() >= 3 && hay.contains(w)))
+                        .or_else(|| {
+                            if cover_pool.is_empty() {
+                                None
+                            } else {
+                                Some(&cover_pool[(card_idx + day_seed) % cover_pool.len()])
+                            }
+                        })
+                        .map(|(_, u)| u.as_str());
+                    let cover_tex = cover_url.and_then(|u| covers.get(u, 64.0, 64.0));
+                    let art_el = if let Some(tex) = cover_tex {
                         div()
-                            .id(me)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h(92.0)
-                            .radius(14.0)
+                            .size(62.0, 62.0)
+                            .radius(11.0)
                             .clip()
-                            .scale(press)
-                            .child(
-                                paint(move |p: &mut Painter<'_>, rect: Rect| {
-                                    p.scene.fill(
-                                        rect,
-                                        14.0,
-                                        Fill::Linear {
-                                            from: (rect.x, rect.y),
-                                            to: (rect.right(), rect.bottom()),
-                                            start: rich_start.lerp(rich_end, 0.25 - 0.18 * lit),
-                                            end: rich_end,
-                                        },
-                                    );
-                                    // subtle Cadenza resonance rings anchored bottom-right
-                                    let cx = rect.right() - 18.0;
-                                    let cy = rect.bottom() - 10.0;
-                                    let r1 = 30.0 + 3.0 * lit;
-                                    let r2 = 48.0 + 4.0 * lit;
-                                    p.scene.stroke(Rect::new(cx - r1, cy - r1, r1 * 2.0, r1 * 2.0), r1, 2.0, Color::WHITE.with_alpha(0.18 + 0.10 * lit));
-                                    p.scene.stroke(Rect::new(cx - r2, cy - r2, r2 * 2.0, r2 * 2.0), r2, 1.5, Color::WHITE.with_alpha(0.09 + 0.06 * lit));
-                                    p.scene.stroke(rect, 14.0, 1.0, Color::WHITE.with_alpha(0.14 + 0.16 * lit));
-                                })
-                                .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-                            )
-                            .child(text(item.title.clone(), bold(16.5, TEXT).lines(2)).absolute(Some(16.0), Some(56.0), None, Some(18.0)))
+                            .absolute(None, Some(10.0), Some(10.0), None)
+                            .shadow(8.0, 18.0, Color::BLACK.with_alpha(0.42))
+                            .stroke(1.0, Color::WHITE.with_alpha(0.22))
+                            .child(crate::ui::image(tex).w_full().h_full().radius(11.0))
                     } else {
-                        // compact 3-column jewel-tinted genre card
-                        let tint = Color::rgba(color.r, color.g, color.b, 0.22 + 0.12 * lit);
-                        let rim = Color::rgba(color.r, color.g, color.b, 0.42 + 0.25 * lit);
-                        div()
-                            .id(me)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .h(54.0)
-                            .radius(13.0)
-                            .bg(Color::hex(0x161922))
-                            .clip()
-                            .scale(press)
-                            .child(
-                                paint(move |p: &mut Painter<'_>, rect: Rect| {
-                                    p.scene.fill(
-                                        rect,
-                                        13.0,
-                                        Fill::Linear {
-                                            from: (rect.x, rect.y),
-                                            to: (rect.right(), rect.bottom()),
-                                            start: tint,
-                                            end: Color::rgba(color.r, color.g, color.b, 0.07 + 0.06 * lit),
-                                        },
-                                    );
-                                    p.scene.stroke(rect, 13.0, 1.0, rim);
-                                })
-                                .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
-                            )
-                            .child(
-                                row()
-                                    .w_full()
-                                    .h_full()
-                                    .px(14.0)
-                                    .align_center()
-                                    .child(text(item.title.clone(), bold(13.5, TEXT).lines(1)).grow(1.0).min_w(0.0)),
-                            )
+                        row()
+                            .size(56.0, 56.0)
+                            .radius(11.0)
+                            .center()
+                            .absolute(None, Some(12.0), Some(12.0), None)
+                            .bg(Color::BLACK.with_alpha(0.24))
+                            .stroke(1.0, Color::WHITE.with_alpha(0.14))
+                            .child(icon("cadenza", 22.0, Color::WHITE.with_alpha(0.48)))
                     };
+
+                    let card = div()
+                        .id(me)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(92.0)
+                        .radius(16.0)
+                        .clip()
+                        .scale(press)
+                        .child(
+                            paint(move |p: &mut Painter<'_>, rect: Rect| {
+                                p.scene.fill(
+                                    rect,
+                                    16.0,
+                                    Fill::Linear {
+                                        from: (rect.x, rect.y),
+                                        to: (rect.right(), rect.bottom()),
+                                        start: rich_start.lerp(rich_end, 0.18 - 0.14 * lit),
+                                        end: rich_end,
+                                    },
+                                );
+                                p.scene.stroke(rect, 16.0, 1.0, Color::WHITE.with_alpha(0.14 + 0.16 * lit));
+                            })
+                            .absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+                        )
+                        .child(art_el)
+                        .child(
+                            col()
+                                .w_full()
+                                .h_full()
+                                .justify_between()
+                                .pad(12.0, 82.0, 12.0, 14.0)
+                                .child(
+                                    row()
+                                        .gap(5.0)
+                                        .align_center()
+                                        .child(icon("cadenza", 12.5, Color::WHITE.with_alpha(0.78)))
+                                        .child(text(tag, bold(9.5, Color::WHITE.with_alpha(0.68)).tracking(0.08))),
+                                )
+                                .child(text(item.title.clone(), bold(16.0, TEXT).lines(2).tracking(-0.02))),
+                        );
                     r = r.child(card);
                 }
                 for _ in chunk.len()..cols {
@@ -950,11 +1042,11 @@ fn top_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem) -> El<'a
     let accent = crate::theme::accent();
     let liquid = crate::theme::is_liquid_glass();
     let art = artwork::artwork(covers, artwork::item_art(item), artwork::shape(item, 14.0), 108.0, 108.0).shadow(10.0, 28.0, Color::BLACK.with_alpha(0.4));
-    let kind = item_kind(item);
+    let kind = item_kind(item).to_uppercase();
     let explicit = item_explicit(item);
     let sub_line = item_top_subtitle(item);
-    let meta = row()
-        .gap(8.0)
+    let badge_row = row()
+        .gap(7.0)
         .align_center()
         .child(
             row()
@@ -963,40 +1055,40 @@ fn top_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem) -> El<'a
                 .radius(6.0)
                 .no_shrink()
                 .bg(accent.with_alpha(0.18))
-                .child(text(kind, bold(11.0, accent))),
+                .stroke(1.0, accent.with_alpha(0.35))
+                .child(text(kind, bold(10.0, accent).tracking(0.06))),
         )
-        .child_if(explicit, explicit_badge)
-        .child(text(sub_line, font(13.5, TEXT_SECONDARY).lines(1)).min_w(0.0));
+        .child_if(explicit, explicit_badge);
     let words = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(6.0)
-        .child(text(item_title(item), bold(24.0, TEXT).tracking(-0.03).lines(2)))
-        .child(meta);
-    let plays = !round;
+        .gap(5.0)
+        .child(badge_row)
+        .child(text(item_title(item), bold(23.0, TEXT).tracking(-0.03).lines(2)))
+        .child(text(sub_line, font(13.5, TEXT_SECONDARY).lines(1)).min_w(0.0));
     let play_lit = hover(ui, play);
     let mut card = row()
         .id(me)
         .w_full()
         .p(18.0)
         .gap(18.0)
-        .radius(16.0)
+        .radius(18.0)
         .align_center()
-        .bg(if liquid { Color::WHITE.with_alpha(0.07 + 0.05 * lit) } else { CARD_GREY.lerp(Color::hex(0x252b3b), lit) })
-        .stroke(1.0, Color::WHITE.with_alpha(if liquid { 0.20 + 0.14 * lit } else { 0.08 + 0.08 * lit }))
+        .bg(if liquid { Color::WHITE.with_alpha(0.07 + 0.05 * lit) } else { CARD_GREY.lerp(accent, 0.07 + 0.04 * lit) })
+        .stroke(1.0, if liquid { Color::WHITE.with_alpha(0.20 + 0.14 * lit) } else { accent.with_alpha(0.24 + 0.18 * lit) })
         .child(art)
         .child(words)
-        .child_if(plays, || {
+        .child(
             row()
                 .id(play)
                 .size(46.0, 46.0)
-                .radius(12.0)
+                .radius(14.0)
                 .center()
                 .no_shrink()
                 .bg(accent)
                 .scale(1.0 + 0.05 * play_lit)
-                .child(icon("play", 17.0, crate::theme::BG).margin(0.0, 0.0, 0.0, 2.0))
-        });
+                .child(icon(if round { "arrowRight" } else { "play" }, 17.0, crate::theme::BG).margin(0.0, 0.0, 0.0, if round { 0.0 } else { 2.0 })),
+        );
     if liquid {
         card = card.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
     }

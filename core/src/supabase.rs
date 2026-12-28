@@ -987,7 +987,7 @@ pub async fn fetch_cloud_history(
             ("userid", format!("eq.{userid}")),
             ("select", "userid,song_id,song_json,duration_secs,played_at".to_string()),
             ("order", "played_at.desc".to_string()),
-            ("limit", "500".to_string()),
+            ("limit", "2000".to_string()),
         ])
         .timeout(Duration::from_secs(12));
     if cfg.anon_key.starts_with("eyJ") {
@@ -1029,4 +1029,331 @@ pub async fn push_cloud_play(
         return Err(format!("History push HTTP {}", resp.status().as_u16()));
     }
     Ok(())
+}
+
+pub async fn push_cloud_plays_batch(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    events: &[CloudListenEvent],
+) -> Result<(), String> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    for chunk in events.chunks(80) {
+        let mut req = http
+            .post(format!("{}/rest/v1/user_listening_history?on_conflict=userid,song_id,played_at", cfg.url))
+            .header("apikey", &cfg.anon_key)
+            .header("Content-Type", "application/json")
+            .header("Prefer", "resolution=ignore-duplicates,return=minimal")
+            .json(chunk)
+            .timeout(Duration::from_secs(15));
+        if cfg.anon_key.starts_with("eyJ") {
+            req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        let resp = req.send().await.map_err(|e| format!("History batch push failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("History batch push HTTP {}", resp.status().as_u16()));
+        }
+    }
+    Ok(())
+}
+
+// --- Cadenza Connect (Spotify-Style Live Output Switcher & Remote Control) ---
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnlineDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub last_seen_at: i64,
+}
+
+fn default_volume() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveSession {
+    pub active_device_id: String,
+    pub active_device_name: String,
+    pub active_platform: String,
+    #[serde(default)]
+    pub song_json: Option<crate::youtube::models::SongItem>,
+    #[serde(default)]
+    pub queue_json: Vec<crate::youtube::models::SongItem>,
+    #[serde(default)]
+    pub queue_index: i64,
+    #[serde(default)]
+    pub position_ms: i64,
+    #[serde(default)]
+    pub is_playing: bool,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub command_seq: i64,
+    #[serde(default)]
+    pub pending_command: Option<Value>,
+}
+
+pub async fn fetch_server_time_ms(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+) -> Result<i64, String> {
+    let mut req = http
+        .post(format!("{}/rest/v1/rpc/get_server_time_ms", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({}))
+        .timeout(Duration::from_secs(6));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("server_time HTTP {}", resp.status().as_u16()));
+    }
+    let val = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+    val.as_i64()
+        .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .ok_or_else(|| "invalid server time response".to_string())
+}
+
+pub async fn run_realtime_connect<F>(
+    cfg: &SupabaseConfig,
+    userid: &str,
+    outbound_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value),
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let base = cfg
+        .url
+        .trim_end_matches('/')
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let ws_url = format!("{base}/realtime/v1/websocket?apikey={}&vsn=1.0.0", cfg.anon_key);
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("realtime connect: {e}"))?;
+    let (mut sink, mut stream) = ws_stream.split();
+    let topic = format!("realtime:cadenza-connect:{userid}");
+    let mut ref_num: u64 = 1;
+
+    let join = serde_json::json!({
+        "topic": topic,
+        "event": "phx_join",
+        "payload": {
+            "config": {
+                "broadcast": { "self": false, "ack": false }
+            }
+        },
+        "ref": ref_num.to_string(),
+    });
+    sink.send(Message::Text(join.to_string().into()))
+        .await
+        .map_err(|e| format!("realtime join: {e}"))?;
+
+    let mut hb = tokio::time::interval(Duration::from_secs(25));
+    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    hb.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = hb.tick() => {
+                ref_num = ref_num.wrapping_add(1);
+                let ping = serde_json::json!({
+                    "topic": "phoenix",
+                    "event": "heartbeat",
+                    "payload": {},
+                    "ref": ref_num.to_string(),
+                });
+                sink.send(Message::Text(ping.to_string().into()))
+                    .await
+                    .map_err(|e| format!("realtime hb: {e}"))?;
+            }
+            maybe_out = outbound_rx.recv() => {
+                let Some(msg) = maybe_out else {
+                    return Ok(());
+                };
+                ref_num = ref_num.wrapping_add(1);
+                let frame = serde_json::json!({
+                    "topic": topic,
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "connect",
+                        "payload": msg,
+                    },
+                    "ref": ref_num.to_string(),
+                });
+                sink.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .map_err(|e| format!("realtime send: {e}"))?;
+            }
+            maybe_in = stream.next() => {
+                match maybe_in {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("event").and_then(Value::as_str) == Some("broadcast") {
+                                if let Some(inner) = v.get("payload").and_then(|p| p.get("payload")).cloned() {
+                                    on_event(inner);
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = sink.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err("realtime closed".into());
+                    }
+                    Some(Err(e)) => {
+                        return Err(format!("realtime recv: {e}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub async fn heartbeat_device(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+    device_id: &str,
+    device_name: &str,
+) -> Result<(), String> {
+    let row = serde_json::json!({
+        "device_id": device_id,
+        "userid": userid,
+        "device_name": device_name,
+        "platform": current_platform(),
+        "last_seen_at": chrono::Utc::now().timestamp_millis(),
+    });
+    let mut req = http
+        .post(format!("{}/rest/v1/user_devices?on_conflict=device_id", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "resolution=merge-duplicates,return=minimal")
+        .json(&row)
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("heartbeat HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
+pub async fn fetch_online_devices(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+) -> Result<Vec<OnlineDevice>, String> {
+    let cutoff = chrono::Utc::now().timestamp_millis() - 90_000;
+    let mut req = http
+        .get(format!("{}/rest/v1/user_devices", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("last_seen_at", format!("gte.{cutoff}")),
+            ("select", "device_id,device_name,platform,last_seen_at".to_string()),
+            ("order", "last_seen_at.desc".to_string()),
+        ])
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("devices HTTP {}", resp.status().as_u16()));
+    }
+    resp.json::<Vec<OnlineDevice>>().await.map_err(|e| e.to_string())
+}
+
+pub async fn fetch_live_session(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+) -> Result<Option<LiveSession>, String> {
+    let full_cols = "active_device_id,active_device_name,active_platform,song_json,queue_json,queue_index,position_ms,is_playing,volume,updated_at,command_seq,pending_command";
+    let base_cols = "active_device_id,active_device_name,active_platform,song_json,queue_json,queue_index,position_ms,is_playing,updated_at,command_seq,pending_command";
+    for cols in [full_cols, base_cols] {
+        let mut req = http
+            .get(format!("{}/rest/v1/user_live_session", cfg.url))
+            .header("apikey", &cfg.anon_key)
+            .query(&[
+                ("userid", format!("eq.{userid}")),
+                ("select", cols.to_string()),
+                ("limit", "1".to_string()),
+            ])
+            .timeout(Duration::from_secs(8));
+        if cfg.anon_key.starts_with("eyJ") {
+            req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            let mut rows = resp.json::<Vec<LiveSession>>().await.map_err(|e| e.to_string())?;
+            return Ok(rows.pop());
+        }
+        if resp.status().as_u16() != 400 || cols == base_cols {
+            return Err(format!("live_session HTTP {}", resp.status().as_u16()));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn upsert_live_session(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    payload: &Value,
+) -> Result<(), String> {
+    let mut req = http
+        .post(format!("{}/rest/v1/user_live_session?on_conflict=userid", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "resolution=merge-duplicates,return=minimal")
+        .json(payload)
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        return Ok(());
+    }
+    // Graceful fallback if `volume` column hasn't been migrated in Supabase yet
+    if resp.status().as_u16() == 400 {
+        if let Some(obj) = payload.as_object() {
+            if obj.contains_key("volume") {
+                let mut trimmed = obj.clone();
+                trimmed.remove("volume");
+                let mut retry = http
+                    .post(format!("{}/rest/v1/user_live_session?on_conflict=userid", cfg.url))
+                    .header("apikey", &cfg.anon_key)
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "resolution=merge-duplicates,return=minimal")
+                    .json(&Value::Object(trimmed))
+                    .timeout(Duration::from_secs(8));
+                if cfg.anon_key.starts_with("eyJ") {
+                    retry = retry.header("Authorization", format!("Bearer {}", cfg.anon_key));
+                }
+                if let Ok(r2) = retry.send().await {
+                    if r2.status().is_success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("upsert_live_session HTTP {}", resp.status().as_u16()))
 }

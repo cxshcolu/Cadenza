@@ -66,7 +66,16 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         if steering.is_some() {
             shell.backend.link_remote_stop();
             shell.toast("Back to playing on this computer.".into());
+        } else if shell.connect_is_remote() {
+            shell.connect_take_over_here();
+            shell.toast("Switched audio output to this computer.".into());
         }
+        return;
+    }
+    let cloud_devs = shell.connect_other_devices();
+    if let Some(dev) = cloud_devs.iter().enumerate().find(|(i, _)| ui.clicked(id_at("po-cloud", *i))).map(|(_, d)| d.clone()) {
+        shell.connect_transfer_to(&dev);
+        shell.toast(format!("Switched audio output to {}.", dev.device_name));
         return;
     }
     let Some(device) = targets(shell).into_iter().enumerate().find(|(i, _)| ui.clicked(id_at("po-device", *i))).map(|(_, d)| d) else { return };
@@ -103,26 +112,45 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
         body.push(head(ui, "Device output"));
     }
     // a phone too old to say its volume can't be turned from here, so the bar only shows when it can do something
-    let volume_owner = match &steered {
-        Some((_, name, true)) => Some(name.clone()),
-        Some((_, _, false)) => None,
-        None => Some(here_name.clone()),
+    let volume_owner = if let Some(remote_name) = shell.connect_remote_name() {
+        Some(remote_name)
+    } else {
+        match &steered {
+            Some((_, name, true)) => Some(name.clone()),
+            Some((_, _, false)) => None,
+            None => Some(here_name.clone()),
+        }
     };
     if let Some(owner) = volume_owner {
         body.push(section("Volume"));
         body.push(col().w_full().gap(10.0).pad(12.0, 14.0, 14.0, 14.0).radius(16.0).bg(TILE).child(text(owner, bold(13.5, TEXT))).child(volume::bar(shell, ui)));
     }
 
+    let cloud_devs = shell.connect_other_devices();
+    let cloud_remote = shell.connect_is_remote();
+    let cloud_active_id = shell
+        .connect_session
+        .as_ref()
+        .map(|s| s.active_device_id.as_str())
+        .unwrap_or("");
+
     let speakers = steered.is_none() && !shell.play_on.outputs.is_empty();
-    if !devices.is_empty() || steered.is_some() {
+    if !devices.is_empty() || !cloud_devs.is_empty() || steered.is_some() || cloud_remote {
         body.push(section("Play on"));
-        let here_detail = match (&steered, output) {
-            (Some(_), _) => "Tap to play here again".to_string(),
-            (None, Some(name)) => format!("{name} · Playing"),
-            (None, None) => "Playing".to_string(),
+        let here_picked = steered.is_none() && !cloud_remote;
+        let here_detail = match (here_picked, output) {
+            (false, _) => "Tap to switch audio here".to_string(),
+            (true, Some(name)) => format!("{name} · Active output"),
+            (true, None) => "Active audio output".to_string(),
         };
         let mut list = col().w_full().radius(16.0).bg(TILE).clip();
-        list = list.child(place_row(ui, id("po-here"), "volume", here_name, here_detail, steered.is_none(), true));
+        list = list.child(place_row(ui, id("po-here"), "volume", here_name, here_detail, here_picked, true));
+        for (i, cdev) in cloud_devs.iter().enumerate() {
+            let picked = cloud_remote && cloud_active_id == cdev.device_id;
+            let detail = if picked { "Active audio output".to_string() } else { "Online · Tap to switch audio here".to_string() };
+            let glyph = if cdev.platform == "desktop" { "link" } else { "phone" };
+            list = list.child(place_row(ui, id_at("po-cloud", i), glyph, cdev.device_name.clone(), detail, picked, true));
+        }
         for (i, device) in devices.iter().enumerate() {
             let picked = steered.as_ref().is_some_and(|(sid, _, _)| *sid == device.id);
             let detail = if picked {
@@ -144,7 +172,8 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
     }
 
     let volume_h = if steered.as_ref().is_some_and(|(_, _, says)| !says) { 0.0 } else { 108.0 };
-    let devices_h = if !devices.is_empty() || steered.is_some() { 34.0 + ROW_H * (devices.len() + 1) as f32 } else { 0.0 };
+    let total_targets = devices.len() + cloud_devs.len();
+    let devices_h = if total_targets > 0 || steered.is_some() || cloud_remote { 34.0 + ROW_H * (total_targets + 1) as f32 } else { 0.0 };
     let speakers_h = if speakers { 34.0 + ROW_H * (shell.play_on.outputs.len() + 1) as f32 } else { 0.0 };
     let body_gaps = body.len().saturating_sub(1) as f32 * 10.0;
     let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + devices_h + speakers_h + body_gaps;

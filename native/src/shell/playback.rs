@@ -72,6 +72,11 @@ pub(crate) struct PlayQueue {
 impl Shell {
     // plays a song on its own (or sends it to the remote device when steering one), and youtube's radio fills the queue behind it once it arrives
     pub fn pick(&mut self, song: SongItem) {
+        if let Some(name) = self.connect_remote_name() {
+            self.connect_send_command("transfer", Some(0), Some(0), Some(vec![song]));
+            self.toast(format!("Playing on {name}."));
+            return;
+        }
         if let Some(name) = self.steering_remote_name() {
             self.backend.link_remote_play(vec![song], 0, 0.0, "replace", None);
             self.toast(format!("Playing on {name}."));
@@ -105,6 +110,12 @@ impl Shell {
     // plays a whole list from one of its songs (or hands it to the remote device when steering one)
     pub(crate) fn play_list(&mut self, songs: Vec<SongItem>, index: usize) {
         if songs.is_empty() {
+            return;
+        }
+        if let Some(name) = self.connect_remote_name() {
+            let idx = index.min(songs.len() - 1);
+            self.connect_send_command("transfer", Some(0), Some(idx), Some(songs));
+            self.toast(format!("Playing on {name}."));
             return;
         }
         if let Some(name) = self.steering_remote_name() {
@@ -363,6 +374,11 @@ impl Shell {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.connect_is_remote() {
+            let act = if self.playing() { "pause" } else { "play" };
+            self.connect_send_command(act, None, None, None);
+            return;
+        }
         if self.steered().is_some() {
             return self.backend.link_remote_command("toggle", None);
         }
@@ -436,6 +452,10 @@ impl Shell {
     }
 
     pub fn next(&mut self) {
+        if self.connect_is_remote() {
+            self.connect_send_command("next", None, None, None);
+            return;
+        }
         if self.steered().is_some() {
             return self.backend.link_remote_command("next", None);
         }
@@ -448,6 +468,10 @@ impl Shell {
     }
 
     pub fn previous(&mut self) {
+        if self.connect_is_remote() {
+            self.connect_send_command("prev", None, None, None);
+            return;
+        }
         if self.steered().is_some() {
             return self.backend.link_remote_command("previous", None);
         }
@@ -459,6 +483,9 @@ impl Shell {
     }
 
     pub fn playing(&self) -> bool {
+        if self.connect_is_remote() {
+            return self.connect_session.as_ref().is_some_and(|s| s.is_playing);
+        }
         if let Some(remote) = self.steered() {
             return remote.playing;
         }
@@ -481,6 +508,9 @@ impl Shell {
 
     // where the song the player shows has got to, this computer's or the steered phone's
     pub(crate) fn position(&self) -> f64 {
+        if let Some(pos) = self.connect_remote_position() {
+            return pos;
+        }
         if let Some(at) = self.restored_at() {
             return at;
         }
@@ -488,6 +518,9 @@ impl Shell {
     }
 
     pub(crate) fn duration(&self) -> f64 {
+        if let Some(dur) = self.connect_remote_duration() {
+            return dur;
+        }
         if self.restored_at().is_some() {
             return self.current.as_ref().and_then(|s| s.duration).map_or(0.0, |d| d as f64);
         }
@@ -495,6 +528,10 @@ impl Shell {
     }
 
     pub(crate) fn seek(&mut self, to: f64) {
+        if self.connect_is_remote() {
+            self.connect_send_command("seek", Some((to.max(0.0) * 1000.0) as i64), None, None);
+            return;
+        }
         if self.steered().is_some() {
             return self.backend.link_remote_command("seek", Some(to));
         }
@@ -512,6 +549,10 @@ impl Shell {
 
     // a click on a queue row plays that song, here or on the steered phone
     pub(crate) fn play_queued(&mut self, row: usize) {
+        if self.connect_is_remote() {
+            self.connect_send_command("jump", None, Some(row), None);
+            return;
+        }
         match self.steer.as_ref() {
             Some(steer) => {
                 if let Some(spot) = steer.spot(row) {

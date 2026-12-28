@@ -183,9 +183,7 @@ pub fn parsed_duration(s: &str) -> Option<i64> {
 pub fn is_artist_page(pt: &str) -> bool {
     matches!(
         pt,
-        "MUSIC_PAGE_TYPE_ARTIST"
-            | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
-            | "MUSIC_PAGE_TYPE_USER_CHANNEL"
+        "MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_LIBRARY_ARTIST"
     )
 }
 

@@ -1625,13 +1625,21 @@ impl Library {
         events: Vec<crate::supabase::CloudListenEvent>,
     ) -> LibrarySnapshot {
         let mut store = self.data.write().await;
-        let mut have: HashSet<(String, i64)> =
-            store.events.iter().map(|e| (e.song_id.clone(), e.played_at)).collect();
+        // Build ±15-second deduplication map per song_id so cross-device plays never double-count
+        let mut by_song: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
+        for e in &store.events {
+            by_song.entry(e.song_id.clone()).or_default().push(e.played_at);
+        }
         let mut changed = false;
         for ev in events {
-            if ev.song_id.is_empty() || !have.insert((ev.song_id.clone(), ev.played_at)) {
+            if ev.song_id.is_empty() {
                 continue;
             }
+            let times = by_song.entry(ev.song_id.clone()).or_default();
+            if times.iter().any(|&t| (t - ev.played_at).abs() <= 15_000) {
+                continue;
+            }
+            times.push(ev.played_at);
             let entry = Self::upsert_song(&mut store, &ev.song_json);
             entry.play_count += 1;
             if entry.last_played_at.map(|t| t < ev.played_at).unwrap_or(true) {
@@ -1650,6 +1658,23 @@ impl Library {
         }
         drop(store);
         self.snapshot().await
+    }
+
+    pub async fn local_history_for_cloud(&self, userid: &str, limit: usize) -> Vec<crate::supabase::CloudListenEvent> {
+        let store = self.data.read().await;
+        let mut out = Vec::new();
+        for ev in store.events.iter().rev().take(limit) {
+            if let Some(entry) = store.songs.get(&ev.song_id) {
+                out.push(crate::supabase::CloudListenEvent {
+                    userid: userid.to_string(),
+                    song_id: ev.song_id.clone(),
+                    song_json: entry.item.clone(),
+                    duration_secs: (ev.play_time / 1000).max(entry.item.duration.unwrap_or(180)).max(1),
+                    played_at: ev.played_at,
+                });
+            }
+        }
+        out
     }
 }
 

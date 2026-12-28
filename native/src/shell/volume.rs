@@ -62,6 +62,12 @@ impl Shell {
 
     // the level the slider shows, a steered phone's when it says, otherwise this computer's
     pub(crate) fn shown_volume(&self) -> f32 {
+        if self.connect_is_remote() {
+            return self
+                .volume
+                .wanted
+                .unwrap_or_else(|| self.connect_session.as_ref().map(|s| s.volume).unwrap_or(1.0));
+        }
         match self.steered().and_then(|r| r.volume) {
             Some(theirs) => self.volume.wanted.unwrap_or(theirs),
             None => self.player.volume(),
@@ -70,6 +76,15 @@ impl Shell {
 
     // moves this computer's volume, or the steered phone's a few times a second while the drag goes on
     fn move_volume(&mut self, level: f32, now: f32) {
+        if self.connect_is_remote() {
+            self.volume.wanted = Some(level);
+            self.volume.wanted_until = now + HOLD_WANTED;
+            if now - self.volume.sent_at >= SEND_EVERY {
+                self.volume.sent_at = now;
+                self.connect_send_volume(level);
+            }
+            return;
+        }
         if self.steered().and_then(|r| r.volume).is_none() {
             self.player.set_volume(level);
             return;
@@ -84,6 +99,14 @@ impl Shell {
 
     // a finished drag, the last spot goes to the phone, and this computer's own level is saved
     fn settle_volume(&mut self, now: f32) {
+        if self.connect_is_remote() {
+            if let Some(level) = self.volume.wanted {
+                self.volume.sent_at = now;
+                self.volume.wanted_until = now + HOLD_WANTED;
+                self.connect_send_volume(level);
+            }
+            return;
+        }
         match self.volume.wanted.filter(|_| self.steered().is_some()) {
             Some(level) => {
                 self.volume.sent_at = now;

@@ -154,6 +154,15 @@ pub enum Reply {
     RegisteredId(String),
     AccountBindConflict { rejected_provider: String, primary_id: Option<String> },
     DownloadedIds(std::collections::HashSet<String>),
+    ConnectState {
+        devices: Vec<cadenza_core::supabase::OnlineDevice>,
+        session: Option<cadenza_core::supabase::LiveSession>,
+        clock_offset_ms: i64,
+    },
+    ConnectRealtime {
+        payload: serde_json::Value,
+        clock_offset_ms: i64,
+    },
 }
 
 // what came back from the profile list, either the list after a change, a passcode check, or a problem
@@ -382,6 +391,8 @@ enum Request {
     SyncAccountLibrary { url: String, anon_key: String, prev_userid: Option<String>, userid: String },
     SwitchToGuestLibrary { prev_userid: String },
     DownloadUpdate(Release),
+    ConnectPublish(serde_json::Value),
+    ConnectBroadcast(serde_json::Value),
     McpRestart,
 }
 
@@ -627,6 +638,23 @@ tokio::spawn(async move {
                                     snap_opt = Some(lib_rt.merge_cloud_account(cloud_pl, cloud_lk).await);
                                 }
                                 if let Ok(cloud_hist) = hist_res {
+                                    // Backfill any local plays missing from cloud (within ±15s dedup window)
+                                    let local_hist = lib_rt.local_history_for_cloud(&uid, 1500).await;
+                                    let mut cloud_by_song: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
+                                    for ev in &cloud_hist {
+                                        cloud_by_song.entry(ev.song_id.clone()).or_default().push(ev.played_at);
+                                    }
+                                    let missing: Vec<_> = local_hist
+                                        .into_iter()
+                                        .filter(|ev| {
+                                            cloud_by_song
+                                                .get(&ev.song_id)
+                                                .is_none_or(|ts| !ts.iter().any(|&t| (t - ev.played_at).abs() <= 15_000))
+                                        })
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        let _ = cadenza_core::supabase::push_cloud_plays_batch(&http_rt, &cfg, &missing).await;
+                                    }
                                     snap_opt = Some(lib_rt.merge_cloud_history(cloud_hist).await);
                                 }
                                 if let Some(snap) = snap_opt {
@@ -638,8 +666,101 @@ tokio::spawn(async move {
                         });
                     }
 
+                    // Cadenza Connect: server-clock calibration + Supabase Realtime WebSocket + 4.5s REST fallback
+                    let (connect_ws_tx, mut connect_ws_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+                    let connect_clock_offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+                    {
+                        let lib_ws = library.clone();
+                        let out_ws = outgoing.clone();
+                        let wk_ws = wake.clone();
+                        let clk_ws = connect_clock_offset.clone();
+                        tokio::spawn(async move {
+                            loop {
+                                let s = lib_ws.get_settings().await;
+                                let uid = crate::shell::settings_prefs::registered_id(&s);
+                                let cfg_opt = crate::shell::settings_prefs::supabase_config(&s);
+                                if uid.is_empty() || cfg_opt.is_none() {
+                                    // Drain any queued broadcasts while signed out
+                                    while connect_ws_rx.try_recv().is_ok() {}
+                                    tokio::time::sleep(Duration::from_secs(4)).await;
+                                    continue;
+                                }
+                                let cfg = cfg_opt.unwrap();
+                                let out_cb = out_ws.clone();
+                                let wk_cb = wk_ws.clone();
+                                let clk_cb = clk_ws.clone();
+                                let _ = cadenza_core::supabase::run_realtime_connect(
+                                    &cfg,
+                                    &uid,
+                                    &mut connect_ws_rx,
+                                    move |payload| {
+                                        let offset = clk_cb.load(std::sync::atomic::Ordering::Relaxed);
+                                        if out_cb.send(Reply::ConnectRealtime { payload, clock_offset_ms: offset }).is_ok() {
+                                            wk_cb();
+                                        }
+                                    },
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_secs(4)).await;
+                            }
+                        });
+                    }
+                    {
+                        let lib_c = library.clone();
+                        let http_c = innertube.http.clone();
+                        let out_c = outgoing.clone();
+                        let wk_c = wake.clone();
+                        let clk_c = connect_clock_offset.clone();
+                        tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(Duration::from_millis(4500));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            let mut tick_count: u64 = 0;
+                            loop {
+                                ticker.tick().await;
+                                tick_count = tick_count.wrapping_add(1);
+                                let s = lib_c.get_settings().await;
+                                let uid = crate::shell::settings_prefs::registered_id(&s);
+                                if uid.is_empty() {
+                                    continue;
+                                }
+                                let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) else {
+                                    continue;
+                                };
+                                // Calibrate PC clock against Supabase server clock on first tick and every ~90s
+                                if tick_count == 1 || tick_count % 20 == 0 {
+                                    let t0 = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                                    if let Ok(server_ms) = cadenza_core::supabase::fetch_server_time_ms(&http_c, &cfg).await {
+                                        let t1 = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(t0);
+                                        let local_mid = (t0 + t1) / 2;
+                                        clk_c.store(server_ms - local_mid, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                                let dev_id = format!("pc_{}", crate::shell::settings_prefs::pref_str(&s, &["telemetry", "installId"], "desktop"));
+                                let dev_name = std::env::var("COMPUTERNAME")
+                                    .or_else(|_| std::env::var("HOSTNAME"))
+                                    .ok()
+                                    .filter(|n| !n.trim().is_empty())
+                                    .unwrap_or_else(|| "Windows PC".to_string());
+                                if tick_count % 3 == 1 {
+                                    let _ = cadenza_core::supabase::heartbeat_device(&http_c, &cfg, &uid, &dev_id, &dev_name).await;
+                                }
+                                let (devs, sess) = tokio::join!(
+                                    cadenza_core::supabase::fetch_online_devices(&http_c, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_live_session(&http_c, &cfg, &uid),
+                                );
+                                if let (Ok(devices), Ok(session)) = (devs, sess) {
+                                    let offset = clk_c.load(std::sync::atomic::Ordering::Relaxed);
+                                    if out_c.send(Reply::ConnectState { devices, session, clock_offset_ms: offset }).is_ok() {
+                                        wk_c();
+                                    }
+                                }
+                            }
+                        });
+                    }
+
                     let lossless_cache: LosslessCache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
                     while let Some(request) = incoming.recv().await {
+                        let connect_ws_tx = connect_ws_tx.clone();
                         let mods = mods.clone();
                         let scrobble_queue = scrobble_queue.clone();
                         let translate_cache = translate_cache.clone();
@@ -2408,6 +2529,17 @@ tokio::spawn(async move {
                                 Request::ListenbrainzCheck(token) => {
                                     Some(Reply::Integration(IntegrationNews::ListenbrainzChecked(scrobble::listenbrainz_user(&innertube.http, &token).await)))
                                 }
+                                Request::ConnectPublish(payload) => {
+                                    let s = library.get_settings().await;
+                                    if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) {
+                                        let _ = cadenza_core::supabase::upsert_live_session(&innertube.http, &cfg, &payload).await;
+                                    }
+                                    None
+                                }
+                                Request::ConnectBroadcast(payload) => {
+                                    let _ = connect_ws_tx.send(payload);
+                                    None
+                                }
                                 Request::McpRestart => {
                                     let current = library.get_settings().await;
                                     mcp_host.lock().await.stop();
@@ -2766,6 +2898,14 @@ tokio::spawn(async move {
         let _ = self.requests.send(Request::DownloadUpdate(release));
     }
 
+    pub fn connect_publish(&self, payload: serde_json::Value) {
+        let _ = self.requests.send(Request::ConnectPublish(payload));
+    }
+
+    pub fn connect_broadcast(&self, payload: serde_json::Value) {
+        let _ = self.requests.send(Request::ConnectBroadcast(payload));
+    }
+
     pub fn listenbrainz_check(&self, token: String) {
         let _ = self.requests.send(Request::ListenbrainzCheck(token));
     }
@@ -3076,14 +3216,12 @@ async fn discord_oauth_sign_in(
             let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            cadenza_core::integrations::bring_to_front();
             if let Some(q) = path.split_once('?').map(|(_, q)| q) {
                 if let Some(tok) = q.split('&').find_map(|pair| pair.strip_prefix("access_token=")).filter(|s| !s.is_empty()) {
-                    cadenza_core::integrations::bring_to_front();
                     break Some(Ok(percent_decode_simple(tok)));
                 }
             }
-            cadenza_core::integrations::bring_to_front();
             break Some(Err("Discord authorization was cancelled.".into()));
         } else {
             let reply = format!(
@@ -3138,7 +3276,7 @@ setTimeout(()=>{{window.location.replace(u);}},180);
 </script>"#
             )
         } else {
-            r#"<script>document.getElementById('c').onclick=(e)=>{e.preventDefault();window.close();};</script>"#.to_string()
+            r#"<script>document.getElementById('c').onclick=(e)=>{e.preventDefault();window.close();};setTimeout(()=>{window.close();},180);</script>"#.to_string()
         }
     } else if is_android {
         format!(
@@ -3157,8 +3295,8 @@ else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';
 const p=new URLSearchParams(location.hash.slice(1));const tok=p.get('access_token');
 const t=document.getElementById('t'),s=document.getElementById('s'),dot=document.getElementById('d');
 document.getElementById('c').onclick=(e)=>{{e.preventDefault();window.close();}};
-if(tok){{fetch('/token?access_token='+encodeURIComponent(tok)).then(()=>{{t.textContent='{provider} connected';s.textContent='You can close this tab and return to Cadenza.';dot.className='dot ok';}});}}
-else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';s.textContent='You can close this tab.';dot.className='dot err';}});}}
+if(tok){{fetch('/token?access_token='+encodeURIComponent(tok)).then(()=>{{t.textContent='{provider} connected';s.textContent='Returning to Cadenza…';dot.className='dot ok';setTimeout(()=>{{window.close();}},160);}});}}
+else{{fetch('/token?error=denied').then(()=>{{t.textContent='Sign-in cancelled';s.textContent='Returning to Cadenza…';dot.className='dot err';setTimeout(()=>{{window.close();}},240);}});}}
 </script>"#
         )
     };

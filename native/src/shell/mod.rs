@@ -253,6 +253,18 @@ pub struct Shell {
     library_empty: Option<bool>,
     liked_ids: HashSet<String>,
     downloaded_ids: HashSet<String>,
+    // Cadenza Connect (Spotify-style cloud output switcher & remote control)
+    pub(crate) connect_devices: Vec<cadenza_core::supabase::OnlineDevice>,
+    pub(crate) connect_session: Option<cadenza_core::supabase::LiveSession>,
+    pub(crate) connect_last_cmd_seq: i64,
+    pub(crate) connect_transfer_lock_until_ms: i64,
+    pub(crate) connect_optimistic_until_ms: i64,
+    pub(crate) connect_last_applied_at: i64,
+    pub(crate) connect_clock_offset_ms: i64,
+    pub(crate) connect_pub_at: f32,
+    pub(crate) connect_last_pub_song: String,
+    pub(crate) connect_last_pub_playing: bool,
+    pub(crate) connect_last_pub_pos_ms: i64,
     mirror_pushed_at: f32,
     mirror_sig: u64,
     home: Home,
@@ -466,6 +478,17 @@ impl Shell {
             library_empty: None,
             liked_ids: HashSet::new(),
             downloaded_ids: HashSet::new(),
+            connect_devices: Vec::new(),
+            connect_session: None,
+            connect_last_cmd_seq: Self::unix_now_ms() - 5000,
+            connect_transfer_lock_until_ms: 0,
+            connect_optimistic_until_ms: 0,
+            connect_last_applied_at: 0,
+            connect_clock_offset_ms: 0,
+            connect_pub_at: -10.0,
+            connect_last_pub_song: String::new(),
+            connect_last_pub_playing: false,
+            connect_last_pub_pos_ms: 0,
             mirror_pushed_at: -10.0,
             mirror_sig: 0,
             home: Home::new(gpu, renderer)?,
@@ -492,6 +515,431 @@ impl Shell {
 
     pub fn submit_lossless_token(&mut self, token: String) {
         self.backend.submit_lossless_token(token);
+    }
+
+    pub(crate) fn connect_device_id(&self) -> String {
+        format!("pc_{}", settings_prefs::pref_str(&self.settings, &["telemetry", "installId"], "desktop"))
+    }
+
+    pub(crate) fn connect_device_name(&self) -> String {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Windows PC".to_string())
+    }
+
+    pub(crate) fn connect_other_devices(&self) -> Vec<cadenza_core::supabase::OnlineDevice> {
+        let my_id = self.connect_device_id();
+        self.connect_devices.iter().filter(|d| d.device_id != my_id).cloned().collect()
+    }
+
+    fn unix_now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn connect_now_ms(&self) -> i64 {
+        Self::unix_now_ms() + self.connect_clock_offset_ms
+    }
+
+    pub(crate) fn connect_is_remote(&self) -> bool {
+        let my_id = self.connect_device_id();
+        let now_ms = self.connect_now_ms();
+        self.connect_session
+            .as_ref()
+            .is_some_and(|s| !s.active_device_id.is_empty() && s.active_device_id != my_id && (now_ms - s.updated_at).abs() < 35_000 && s.song_json.is_some())
+    }
+
+    pub(crate) fn connect_remote_name(&self) -> Option<String> {
+        if !self.connect_is_remote() {
+            return None;
+        }
+        self.connect_session.as_ref().map(|s| s.active_device_name.clone())
+    }
+
+    pub(crate) fn connect_remote_position(&self) -> Option<f64> {
+        if !self.connect_is_remote() {
+            return None;
+        }
+        let s = self.connect_session.as_ref()?;
+        let elapsed = if s.is_playing {
+            (self.connect_now_ms() - s.updated_at).clamp(0, 25_000)
+        } else {
+            0
+        };
+        let dur_ms = s.song_json.as_ref().and_then(|x| x.duration).map(|d| d * 1000).unwrap_or(99_999_999);
+        Some(((s.position_ms + elapsed).clamp(0, dur_ms)) as f64 / 1000.0)
+    }
+
+    pub(crate) fn connect_remote_duration(&self) -> Option<f64> {
+        if !self.connect_is_remote() {
+            return None;
+        }
+        let s = self.connect_session.as_ref()?;
+        s.song_json.as_ref().and_then(|x| x.duration).map(|d| d as f64)
+    }
+
+    pub(crate) fn connect_send_volume(&mut self, vol: f32) {
+        let uid = settings_prefs::registered_id(&self.settings);
+        let Some(remote) = self.connect_session.clone() else { return };
+        if uid.is_empty() {
+            return;
+        }
+        let v = vol.clamp(0.0, 1.0);
+        let now_ms = self.connect_now_ms();
+        let next_seq = now_ms;
+        self.connect_last_cmd_seq = next_seq;
+        self.connect_optimistic_until_ms = now_ms + 1800;
+        self.connect_last_applied_at = now_ms;
+        let cmd = serde_json::json!({
+            "kind": "cmd",
+            "target_device_id": remote.active_device_id,
+            "command_seq": next_seq,
+            "action": "volume",
+            "volume": v,
+        });
+        self.backend.connect_broadcast(cmd.clone());
+        let payload = serde_json::json!({
+            "userid": uid,
+            "active_device_id": remote.active_device_id,
+            "active_device_name": remote.active_device_name,
+            "active_platform": remote.active_platform,
+            "song_json": remote.song_json,
+            "queue_json": remote.queue_json,
+            "queue_index": remote.queue_index,
+            "position_ms": remote.position_ms,
+            "is_playing": remote.is_playing,
+            "volume": v,
+            "updated_at": now_ms,
+            "command_seq": next_seq,
+            "pending_command": cmd,
+        });
+        self.backend.connect_publish(payload);
+        if let Some(ref mut sess) = self.connect_session {
+            sess.volume = v;
+        }
+    }
+
+    pub(crate) fn connect_send_command(
+        &mut self,
+        action: &str,
+        position_ms: Option<i64>,
+        queue_index: Option<usize>,
+        songs: Option<Vec<SongItem>>,
+    ) {
+        let uid = settings_prefs::registered_id(&self.settings);
+        let Some(remote) = self.connect_session.clone() else { return };
+        if uid.is_empty() {
+            return;
+        }
+        let now_ms = self.connect_now_ms();
+        let next_seq = now_ms;
+        self.connect_last_cmd_seq = next_seq;
+        self.connect_optimistic_until_ms = now_ms + 1800;
+        self.connect_last_applied_at = now_ms;
+
+        let mut cmd = serde_json::json!({
+            "kind": "cmd",
+            "target_device_id": remote.active_device_id,
+            "command_seq": next_seq,
+            "action": action,
+        });
+        if let Some(ms) = position_ms {
+            cmd["position_ms"] = serde_json::json!(ms);
+        }
+        if let Some(idx) = queue_index {
+            cmd["queue_index"] = serde_json::json!(idx);
+        }
+        let mut new_song = remote.song_json.clone();
+        let mut new_queue = remote.queue_json.clone();
+        let mut new_idx = remote.queue_index;
+        let mut new_pos = position_ms.unwrap_or(remote.position_ms);
+        if let Some(ref list) = songs {
+            if !list.is_empty() {
+                let safe_idx = queue_index.unwrap_or(0).min(list.len().saturating_sub(1));
+                let slice: Vec<_> = list.iter().take(30).cloned().collect();
+                new_song = Some(list[safe_idx].clone());
+                new_queue = slice.clone();
+                new_idx = safe_idx as i64;
+                new_pos = 0;
+                cmd["song_json"] = serde_json::to_value(&list[safe_idx]).unwrap_or(serde_json::Value::Null);
+                cmd["queue_json"] = serde_json::to_value(&slice).unwrap_or(serde_json::Value::Null);
+                cmd["queue_index"] = serde_json::json!(safe_idx);
+                cmd["position_ms"] = serde_json::json!(0);
+            }
+        } else if let Some(idx) = queue_index {
+            if idx < new_queue.len() {
+                new_song = Some(new_queue[idx].clone());
+                new_idx = idx as i64;
+                new_pos = 0;
+            }
+        }
+        let new_playing = match action {
+            "pause" => false,
+            "play" | "transfer" | "jump" => true,
+            _ => remote.is_playing,
+        };
+
+        // Instant WebSocket delivery (<150ms) + REST persistence
+        self.backend.connect_broadcast(cmd.clone());
+        let payload = serde_json::json!({
+            "userid": uid,
+            "active_device_id": remote.active_device_id,
+            "active_device_name": remote.active_device_name,
+            "active_platform": remote.active_platform,
+            "song_json": new_song,
+            "queue_json": new_queue,
+            "queue_index": new_idx,
+            "position_ms": new_pos,
+            "is_playing": new_playing,
+            "volume": remote.volume,
+            "updated_at": now_ms,
+            "command_seq": next_seq,
+            "pending_command": cmd,
+        });
+        self.backend.connect_publish(payload);
+
+        // Optimistically mirror remote state on Desktop UI immediately
+        if let Some(ref s) = new_song {
+            let song_changed = self.current.as_ref().map(|c| c.id.as_str()) != Some(s.id.as_str());
+            self.current = Some(s.clone());
+            self.queue = new_queue.clone();
+            self.index = (new_idx.max(0) as usize).min(self.queue.len().saturating_sub(1));
+            if song_changed {
+                self.lyrics = LyricsState::Finding;
+                self.backend.lyrics(s.clone(), crate::backend::LyricsPick::Auto);
+            }
+        }
+        if let Some(ref mut sess) = self.connect_session {
+            sess.song_json = new_song;
+            sess.queue_json = new_queue;
+            sess.queue_index = new_idx;
+            sess.position_ms = new_pos;
+            sess.is_playing = new_playing;
+            sess.updated_at = now_ms;
+            sess.command_seq = next_seq;
+        }
+    }
+
+    pub(crate) fn connect_take_over_here(&mut self) {
+        let uid = settings_prefs::registered_id(&self.settings);
+        if uid.is_empty() {
+            return;
+        }
+        let remote = self.connect_session.clone();
+        let my_id = self.connect_device_id();
+        let my_name = self.connect_device_name();
+        let now_ms = self.connect_now_ms();
+        let next_seq = now_ms;
+        self.connect_last_cmd_seq = next_seq;
+        self.connect_transfer_lock_until_ms = 0;
+        let (song_opt, queue, idx, pos_ms) = if let Some(ref r) = remote {
+            let elapsed = if r.is_playing {
+                (now_ms - r.updated_at).clamp(0, 20_000)
+            } else {
+                0
+            };
+            (r.song_json.clone(), r.queue_json.clone(), r.queue_index.max(0) as usize, r.position_ms + elapsed)
+        } else {
+            (self.current.clone(), self.queue.clone(), self.index, (self.position() * 1000.0) as i64)
+        };
+        let queue_slice: Vec<_> = queue.iter().take(30).cloned().collect();
+        let vol = self.player.volume();
+        let payload = serde_json::json!({
+            "userid": uid,
+            "active_device_id": my_id,
+            "active_device_name": my_name,
+            "active_platform": "desktop",
+            "song_json": song_opt,
+            "queue_json": queue_slice,
+            "queue_index": idx,
+            "position_ms": pos_ms,
+            "is_playing": true,
+            "volume": vol,
+            "updated_at": now_ms,
+            "command_seq": next_seq,
+            "pending_command": serde_json::Value::Null,
+        });
+        let mut ws_state = payload.clone();
+        ws_state["kind"] = serde_json::json!("state");
+        self.backend.connect_broadcast(ws_state);
+        self.backend.connect_publish(payload);
+        self.connect_session = None;
+        if !queue.is_empty() {
+            let safe_idx = idx.min(queue.len().saturating_sub(1));
+            self.play_list(queue, safe_idx);
+            if pos_ms > 1000 {
+                self.seek(pos_ms as f64 / 1000.0);
+            }
+        } else if let Some(s) = song_opt {
+            self.play_list(vec![s], 0);
+            if pos_ms > 1000 {
+                self.seek(pos_ms as f64 / 1000.0);
+            }
+        }
+    }
+
+    pub(crate) fn connect_transfer_to(&mut self, target: &cadenza_core::supabase::OnlineDevice) {
+        let uid = settings_prefs::registered_id(&self.settings);
+        if uid.is_empty() {
+            return;
+        }
+        if self.playing() {
+            self.toggle_play();
+        }
+        let pos_ms = (self.position() * 1000.0) as i64;
+        let now_ms = self.connect_now_ms();
+        let next_seq = now_ms;
+        self.connect_last_cmd_seq = next_seq;
+        self.connect_transfer_lock_until_ms = now_ms + 4500;
+        self.connect_optimistic_until_ms = now_ms + 2500;
+        self.connect_last_applied_at = now_ms;
+        let queue_slice: Vec<_> = self.queue.iter().take(30).cloned().collect();
+        let safe_idx = self.index.min(queue_slice.len().saturating_sub(1));
+        let cmd = serde_json::json!({
+            "kind": "cmd",
+            "target_device_id": target.device_id,
+            "command_seq": next_seq,
+            "action": "transfer",
+            "song_json": self.current,
+            "queue_json": queue_slice,
+            "queue_index": safe_idx,
+            "position_ms": pos_ms,
+        });
+        self.backend.connect_broadcast(cmd.clone());
+        let payload = serde_json::json!({
+            "userid": uid,
+            "active_device_id": target.device_id,
+            "active_device_name": target.device_name,
+            "active_platform": target.platform,
+            "song_json": self.current,
+            "queue_json": queue_slice,
+            "queue_index": safe_idx,
+            "position_ms": pos_ms,
+            "is_playing": true,
+            "volume": 1.0,
+            "updated_at": now_ms,
+            "command_seq": next_seq,
+            "pending_command": cmd,
+        });
+        self.backend.connect_publish(payload);
+    }
+
+    pub(crate) fn connect_publish_if_due(&mut self, now: f32) {
+        if self.connect_is_remote() {
+            return;
+        }
+        let now_ms = self.connect_now_ms();
+        if now_ms < self.connect_transfer_lock_until_ms {
+            return;
+        }
+        let uid = settings_prefs::registered_id(&self.settings);
+        if uid.is_empty() {
+            return;
+        }
+        let Some(ref cur) = self.current else { return };
+        let is_playing = self.playing();
+        let am_active = self.connect_session.as_ref().is_some_and(|s| s.active_device_id == self.connect_device_id());
+        if !is_playing && !am_active {
+            return;
+        }
+        let pos_ms = (self.position() * 1000.0) as i64;
+        let state_changed = cur.id != self.connect_last_pub_song
+            || is_playing != self.connect_last_pub_playing
+            || (pos_ms - self.connect_last_pub_pos_ms).abs() > 3500;
+        let min_gap = if state_changed { 0.25 } else { 2.5 };
+        if now - self.connect_pub_at < min_gap {
+            return;
+        }
+        self.connect_pub_at = now;
+        self.connect_last_pub_song = cur.id.clone();
+        self.connect_last_pub_playing = is_playing;
+        self.connect_last_pub_pos_ms = pos_ms;
+        let queue_slice: Vec<_> = self.queue.iter().take(30).cloned().collect();
+        let safe_idx = self.index.min(queue_slice.len().saturating_sub(1));
+        let payload = serde_json::json!({
+            "userid": uid,
+            "active_device_id": self.connect_device_id(),
+            "active_device_name": self.connect_device_name(),
+            "active_platform": "desktop",
+            "song_json": cur,
+            "queue_json": queue_slice,
+            "queue_index": safe_idx,
+            "position_ms": pos_ms,
+            "is_playing": is_playing,
+            "volume": self.player.volume(),
+            "updated_at": now_ms,
+        });
+        let mut ws_state = payload.clone();
+        ws_state["kind"] = serde_json::json!("state");
+        self.backend.connect_broadcast(ws_state);
+        self.backend.connect_publish(payload);
+    }
+
+    fn handle_connect_command(&mut self, cmd: serde_json::Value) {
+        let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        match action {
+            "play" => {
+                if !self.playing() {
+                    self.toggle_play();
+                }
+            }
+            "pause" => {
+                if self.playing() {
+                    self.toggle_play();
+                }
+            }
+            "next" => self.next(),
+            "prev" => self.previous(),
+            "jump" => {
+                if let Some(idx) = cmd.get("queue_index").and_then(|v| v.as_u64()) {
+                    let i = idx as usize;
+                    if i < self.queue.len() {
+                        self.play_index(i);
+                    }
+                }
+            }
+            "seek" => {
+                if let Some(ms) = cmd.get("position_ms").and_then(|v| v.as_i64()) {
+                    self.seek(ms as f64 / 1000.0);
+                }
+            }
+            "volume" => {
+                if let Some(v) = cmd.get("volume").and_then(|v| v.as_f64()) {
+                    self.player.set_volume((v as f32).clamp(0.0, 1.0));
+                    self.save_volume();
+                }
+            }
+            "play_song" => {
+                if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
+                    self.play_list(vec![s], 0);
+                }
+            }
+            "transfer" => {
+                let pos_ms = cmd.get("position_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                let idx = cmd.get("queue_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let queue: Vec<SongItem> = cmd
+                    .get("queue_json")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if !queue.is_empty() {
+                    let safe_idx = idx.min(queue.len().saturating_sub(1));
+                    self.play_list(queue, safe_idx);
+                    if pos_ms > 1000 {
+                        self.seek(pos_ms as f64 / 1000.0);
+                    }
+                } else if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
+                    self.play_list(vec![s], 0);
+                    if pos_ms > 1000 {
+                        self.seek(pos_ms as f64 / 1000.0);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn open_lossless_check(&mut self) {
@@ -593,6 +1041,7 @@ impl Shell {
             self.mirror_pushed_at = now;
             self.backend.link_update_player(remote::build_mirror(self));
         }
+        self.connect_publish_if_due(now);
     }
 
     // takes in whatever the backend finished since the last frame, capping gpu texture uploads per frame when max_uploads is above 0
@@ -1085,6 +1534,95 @@ impl Shell {
                 self.toast(format!(
                     "That {provider_label} account is already linked to another Cadenza ID. Sign out or unbind it there first."
                 ));
+            }
+            Reply::ConnectState { devices, session, clock_offset_ms } => {
+                self.connect_clock_offset_ms = clock_offset_ms;
+                self.connect_devices = devices;
+                let my_id = self.connect_device_id();
+                let now_ms = self.connect_now_ms();
+                if let Some(ref s) = session {
+                    let is_me = s.active_device_id == my_id;
+                    let fresh = (now_ms - s.updated_at).abs() < 25_000;
+                    if !is_me && fresh {
+                        // Strict single-output rule: Mobile is active -> pause Desktop local audio
+                        if s.is_playing && self.player.has_song() && !self.player.paused() {
+                            self.player.set_paused(true);
+                        }
+                        // Never let an older in-flight REST poll overwrite a newer Realtime WS update or optimistic command
+                        if now_ms >= self.connect_optimistic_until_ms && s.updated_at >= self.connect_last_applied_at {
+                            self.connect_last_applied_at = s.updated_at;
+                            if let Some(ref remote_song) = s.song_json {
+                                let song_changed = self.current.as_ref().map(|c| c.id.as_str()) != Some(remote_song.id.as_str());
+                                self.current = Some(remote_song.clone());
+                                if !s.queue_json.is_empty() {
+                                    self.queue = s.queue_json.clone();
+                                    self.index = (s.queue_index.max(0) as usize).min(self.queue.len().saturating_sub(1));
+                                } else {
+                                    self.queue = vec![remote_song.clone()];
+                                    self.index = 0;
+                                }
+                                if song_changed {
+                                    self.lyrics = LyricsState::Finding;
+                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Auto);
+                                }
+                            }
+                            self.connect_session = session;
+                        }
+                        return;
+                    }
+                    if is_me && s.command_seq > self.connect_last_cmd_seq && (now_ms - s.command_seq).abs() < 15_000 {
+                        self.connect_last_cmd_seq = s.command_seq;
+                        if let Some(cmd) = s.pending_command.clone() {
+                            self.handle_connect_command(cmd);
+                        }
+                    }
+                }
+                if now_ms >= self.connect_optimistic_until_ms {
+                    self.connect_session = session;
+                }
+            }
+            Reply::ConnectRealtime { payload, clock_offset_ms } => {
+                self.connect_clock_offset_ms = clock_offset_ms;
+                let my_id = self.connect_device_id();
+                let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if kind == "cmd" {
+                    let target = payload.get("target_device_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let seq = payload.get("command_seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if target == my_id && seq > self.connect_last_cmd_seq {
+                        self.connect_last_cmd_seq = seq;
+                        self.handle_connect_command(payload);
+                        // Immediately push updated state back so the remote UI snaps in sync
+                        self.connect_pub_at = -10.0;
+                    }
+                } else if kind == "state" {
+                    if let Ok(s) = serde_json::from_value::<cadenza_core::supabase::LiveSession>(payload) {
+                        if !s.active_device_id.is_empty() && s.active_device_id != my_id {
+                            if s.updated_at < self.connect_last_applied_at {
+                                return;
+                            }
+                            self.connect_last_applied_at = s.updated_at;
+                            if s.is_playing && self.player.has_song() && !self.player.paused() {
+                                self.player.set_paused(true);
+                            }
+                            if let Some(ref remote_song) = s.song_json {
+                                let song_changed = self.current.as_ref().map(|c| c.id.as_str()) != Some(remote_song.id.as_str());
+                                self.current = Some(remote_song.clone());
+                                if !s.queue_json.is_empty() {
+                                    self.queue = s.queue_json.clone();
+                                    self.index = (s.queue_index.max(0) as usize).min(self.queue.len().saturating_sub(1));
+                                } else {
+                                    self.queue = vec![remote_song.clone()];
+                                    self.index = 0;
+                                }
+                                if song_changed {
+                                    self.lyrics = LyricsState::Finding;
+                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Auto);
+                                }
+                            }
+                            self.connect_session = Some(s);
+                        }
+                    }
+                }
             }
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
                 // keep only the newest pending gpu reply of each kind while hidden
