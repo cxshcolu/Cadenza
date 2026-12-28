@@ -192,8 +192,12 @@ pub struct ArtistData {
 
 // what github said about updates, and how a download is going
 pub enum UpdateNews {
-    Available(Release),
-    UpToDate { manual: bool },
+    Checked {
+        available: Option<Release>,
+        current: Option<Release>,
+        previous: Option<Release>,
+        manual: bool,
+    },
     CheckFailed { message: String, manual: bool },
     Progress(f32),
     Ready(Prepared),
@@ -2374,9 +2378,13 @@ tokio::spawn(async move {
                                     Some(Reply::Profiles(news))
                                 }
                                 Request::CheckUpdate { previews, manual } => {
-                                    let news = match updater::check(&innertube.http, env!("CARGO_PKG_VERSION"), previews).await {
-                                        Ok(Some(release)) => UpdateNews::Available(release),
-                                        Ok(None) => UpdateNews::UpToDate { manual },
+                                    let news = match updater::check_all(&innertube.http, env!("CARGO_PKG_VERSION"), previews).await {
+                                        Ok(check) => UpdateNews::Checked {
+                                            available: check.available,
+                                            current: check.current_release,
+                                            previous: check.previous_release,
+                                            manual,
+                                        },
                                         Err(message) => UpdateNews::CheckFailed { message, manual },
                                     };
                                     Some(Reply::Update(news))

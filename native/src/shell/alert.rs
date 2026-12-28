@@ -251,7 +251,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
                                     .center()
                                     .bg(acc.with_alpha(0.18))
                                     .stroke(1.0, acc.with_alpha(0.36))
-                                    .child(text("UPDATE AVAILABLE", bold(9.5, acc).tracking(0.08))),
+                                    .child(text(
+                                        if alert.title.contains("Patch Notes") { "PATCH NOTES" } else { "UPDATE AVAILABLE" },
+                                        bold(9.5, acc).tracking(0.08),
+                                    )),
                             )
                             .child(text(format!("v{}", super::update::VERSION), font(11.5, TEXT_TERTIARY))),
                     )

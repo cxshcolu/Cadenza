@@ -2952,15 +2952,41 @@ impl Shell {
     }
 }
 
-// Lightweight ambient floating particles rendered across the workspace (Stardust / Embers / Aurora)
+// Redesigned feathered ambient particles rendered across the workspace (Stardust / Embers / Aurora)
 fn draw_ambient_particles(scene: &mut Scene, area: Rect, time: f32, style: &str) {
     let acc = crate::theme::accent();
-    let base_count = match style {
-        "aurora" => 16,
-        "embers" => 26,
-        _ => 30,
-    };
-    let count = if crate::system::MOBILE { (base_count / 2).max(8) } else { base_count };
+    if style == "aurora" {
+        // Sweeping organic silk-like aurora curtains across the upper canvas
+        for i in 0..4 {
+            let f = i as f32;
+            let phase = time * (0.14 + f * 0.03) + f * 1.7;
+            let cx = area.x + area.w * (0.20 + 0.22 * f + 0.12 * phase.sin());
+            let cy = area.y + area.h * (0.16 + 0.08 * f + 0.05 * (phase * 0.8).cos());
+            let rw = area.w * (0.46 + 0.08 * (phase * 0.6).sin());
+            let rh = area.h * (0.16 + 0.04 * (phase * 0.7).cos());
+            let col = match i % 3 {
+                0 => acc,
+                1 => Color::hex(0x38bdf8),
+                _ => Color::hex(0xa78bfa),
+            };
+            scene.soft(
+                Rect::new(cx - rw * 0.5, cy - rh * 0.5, rw, rh),
+                rh * 0.5,
+                rh * 0.95,
+                col.with_alpha(0.085),
+            );
+            scene.soft(
+                Rect::new(cx - rw * 0.30, cy - rh * 0.30, rw * 0.60, rh * 0.60),
+                rh * 0.30,
+                rh * 0.70,
+                col.with_alpha(0.055),
+            );
+        }
+        return;
+    }
+
+    let base_count = if style == "embers" { 24 } else { 30 };
+    let count = if crate::system::MOBILE { (base_count / 2).max(10) } else { base_count };
     for i in 0..count {
         let f = i as f32;
         let h1 = ((f * 12.9898 + 0.7).sin() * 43758.5453).fract().abs();
@@ -2968,62 +2994,55 @@ fn draw_ambient_particles(scene: &mut Scene, area: Rect, time: f32, style: &str)
         let h3 = ((f * 39.425 + 4.3).sin() * 19531.711).fract().abs();
         let h4 = ((f * 91.173 + 2.5).sin() * 14821.337).fract().abs();
 
-        match style {
-            "embers" => {
-                // warm rising glowing motes with gentle horizontal sway
-                let speed = 18.0 + h3 * 26.0;
-                let py = area.bottom() - ((h2 * area.h + time * speed) % (area.h + 40.0)) + 20.0;
-                let sway = (time * (0.9 + h4 * 1.4) + f * 2.1).sin() * (14.0 + h1 * 18.0);
-                let px = area.x + h1 * area.w + sway;
-                let life = ((py - area.y) / area.h.max(1.0)).clamp(0.0, 1.0);
-                let edge_fade = (life * (1.0 - life) * 4.0).clamp(0.0, 1.0);
-                let sz = 2.0 + h3 * 2.6;
-                let col = if i % 3 == 0 { acc.lerp(Color::WHITE, 0.35) } else { acc };
-                let halo = sz * 3.8;
-                scene.soft(
-                    Rect::new(px - halo * 0.5, py - halo * 0.5, halo, halo),
-                    halo * 0.5,
-                    halo * 0.65,
-                    col.with_alpha(0.16 * edge_fade),
-                );
-                scene.fill(Rect::new(px - sz * 0.5, py - sz * 0.5, sz, sz), sz * 0.5, col.with_alpha(0.45 * edge_fade));
-            }
-            "aurora" => {
-                // slow drifting translucent prism orbs
-                let px = area.x + ((h1 + time * (0.008 + h3 * 0.012)) % 1.0) * area.w;
-                let py = area.y + h2 * area.h + (time * (0.35 + h4 * 0.4) + f).sin() * 28.0;
-                let sz = 24.0 + h3 * 36.0;
-                let col = match i % 3 {
-                    0 => acc,
-                    1 => Color::hex(0x38bdf8),
-                    _ => Color::hex(0xa78bfa),
-                };
-                let pulse = 0.55 + 0.45 * (time * (0.6 + h4 * 0.8) + f * 1.7).sin();
-                scene.soft(
-                    Rect::new(px - sz * 0.5, py - sz * 0.5, sz, sz),
-                    sz * 0.5,
-                    sz * 0.85,
-                    col.with_alpha(0.065 * pulse),
-                );
-            }
-            _ => {
-                // stardust: crisp twinkling starlight & occasional accent sparks drifting slowly
-                let px = area.x + ((h1 + time * (0.006 + h4 * 0.009)) % 1.0) * area.w;
-                let py = area.y + ((h2 - time * (0.005 + h3 * 0.008)).rem_euclid(1.0)) * area.h;
-                let twinkle = 0.35 + 0.65 * (time * (1.2 + h4 * 2.2) + f * 1.9).sin().abs();
-                let is_spark = i % 4 == 0;
-                let sz = if is_spark { 2.4 + h3 * 1.8 } else { 1.4 + h3 * 1.2 };
-                let col = if is_spark { acc } else { Color::WHITE };
-                if is_spark {
-                    let halo = sz * 3.4;
-                    scene.soft(
-                        Rect::new(px - halo * 0.5, py - halo * 0.5, halo, halo),
-                        halo * 0.5,
-                        halo * 0.6,
-                        acc.with_alpha(0.14 * twinkle),
-                    );
-                }
-                scene.fill(Rect::new(px - sz * 0.5, py - sz * 0.5, sz, sz), sz * 0.5, col.with_alpha(0.30 * twinkle));
+        if style == "embers" {
+            // Warm drifting micro-sparks with smooth feathered halo & delicate rising spark trail
+            let depth = 0.45 + h3 * 0.55;
+            let speed = (12.0 + h3 * 22.0) * depth;
+            let py = area.bottom() - ((h2 * area.h + time * speed) % (area.h + 50.0)) + 25.0;
+            let sway = (time * (0.65 + h4 * 0.9) + f * 2.3).sin() * (14.0 + h1 * 18.0);
+            let px = area.x + ((h1 * area.w + sway).rem_euclid(area.w.max(1.0)));
+            let life = ((py - area.y) / area.h.max(1.0)).clamp(0.0, 1.0);
+            let fade = (life * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+            let flicker = 0.70 + 0.30 * (time * (2.6 + h4 * 3.0) + f * 3.1).sin();
+            let alpha = fade * flicker;
+            let col = if i % 3 == 0 { acc.lerp(Color::hex(0xfff1d6), 0.55) } else { acc };
+            let glow_d = (10.0 + h3 * 14.0) * depth;
+            scene.soft(
+                Rect::new(px - glow_d * 0.5, py - glow_d * 0.5, glow_d, glow_d),
+                glow_d * 0.5,
+                glow_d * 0.80,
+                col.with_alpha(0.24 * alpha),
+            );
+            let tail_h = (3.4 + h3 * 4.4) * depth;
+            let tail_w = (1.3 + h3 * 0.8) * depth;
+            scene.fill(
+                Rect::new(px - tail_w * 0.5, py - tail_h * 0.35, tail_w, tail_h),
+                tail_w * 0.5,
+                col.lerp(Color::WHITE, 0.45).with_alpha(0.58 * alpha),
+            );
+        } else {
+            // Stardust — crisp fine 4-point star glints with smooth atmospheric twinkle
+            let px = area.x + ((h1 + time * (0.002 + h4 * 0.004)) % 1.0) * area.w;
+            let py = area.y + ((h2 - time * (0.0015 + h3 * 0.0035)).rem_euclid(1.0)) * area.h;
+            let tw = 0.5 + 0.5 * (time * (0.9 + h4 * 1.7) + f * 2.7).sin();
+            let twinkle = tw * tw;
+            let alpha = 0.14 + 0.68 * twinkle;
+            let col = if i % 5 == 0 { acc.lerp(Color::WHITE, 0.55) } else { Color::WHITE };
+            let arm = 2.0 + h3 * 3.6 * (0.5 + 0.5 * twinkle);
+            let halo_d = arm * 4.0;
+            scene.soft(
+                Rect::new(px - halo_d * 0.5, py - halo_d * 0.5, halo_d, halo_d),
+                halo_d * 0.5,
+                halo_d * 0.75,
+                col.with_alpha(0.28 * alpha),
+            );
+            if h3 > 0.45 {
+                let thick = 1.0;
+                scene.fill(Rect::new(px - arm, py - thick * 0.5, arm * 2.0, thick), 0.5, col.with_alpha(0.68 * alpha));
+                scene.fill(Rect::new(px - thick * 0.5, py - arm, thick, arm * 2.0), 0.5, col.with_alpha(0.68 * alpha));
+            } else {
+                let sz = 1.6 + h3 * 1.2;
+                scene.fill(Rect::new(px - sz * 0.5, py - sz * 0.5, sz, sz), sz * 0.5, col.with_alpha(0.55 * alpha));
             }
         }
     }

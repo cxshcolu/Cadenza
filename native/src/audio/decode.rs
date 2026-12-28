@@ -372,6 +372,7 @@ impl Decoder {
         fade.done += frames as u64;
         fade.next.frames += frames as u64;
         cur.frames += frames as u64;
+        self.shared.decoded_frames.store(cur.frames, Ordering::Release);
         spread(&mixed, self.channels, &mut self.ready);
         let over = fade.done >= fade.total || (fade.out_ended && fade.out.is_empty()) || next_ended;
         if over {

@@ -50,6 +50,13 @@ pub fn platform_words() -> &'static [&'static str] {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseCheck {
+    pub available: Option<Release>,
+    pub current_release: Option<Release>,
+    pub previous_release: Option<Release>,
+}
+
 // true when a is a later version than b, and 1.2.0.3 counts as a preview after 1.2.0
 pub fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| -> Vec<u64> {
@@ -65,8 +72,12 @@ pub fn newer(a: &str, b: &str) -> bool {
     false
 }
 
-// the newest release later than the running one, or none when this is already the latest
-pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Result<Option<Release>, String> {
+pub fn same_version(a: &str, b: &str) -> bool {
+    !newer(a, b) && !newer(b, a)
+}
+
+// checks github releases for a newer version, the running version's notes, and the latest previous version for downgrade
+pub async fn check_all(http: &reqwest::Client, current: &str, previews: bool) -> Result<ReleaseCheck, String> {
     let response = http
         .get(format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))
         .header("User-Agent", "Cadenza")
@@ -80,7 +91,7 @@ pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Res
     }
     let list: Value = response.json().await.map_err(|_| "GitHub sent something unexpected.".to_string())?;
     let words = platform_words();
-    let best = list
+    let releases: Vec<Release> = list
         .as_array()
         .into_iter()
         .flatten()
@@ -108,9 +119,25 @@ pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Res
                 size: asset.and_then(|a| a.get("size")).and_then(Value::as_u64).unwrap_or(0),
             })
         })
-        .filter(|r| newer(&r.version, current))
-        .max_by(|a, b| if newer(&a.version, &b.version) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less });
-    Ok(best)
+        .collect();
+    let cmp_ver = |a: &Release, b: &Release| {
+        if newer(&a.version, &b.version) {
+            std::cmp::Ordering::Greater
+        } else if newer(&b.version, &a.version) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    };
+    let available = releases.iter().filter(|r| newer(&r.version, current)).max_by(|a, b| cmp_ver(a, b)).cloned();
+    let current_release = releases.iter().find(|r| same_version(&r.version, current)).cloned();
+    let previous_release = releases.iter().filter(|r| newer(current, &r.version)).max_by(|a, b| cmp_ver(a, b)).cloned();
+    Ok(ReleaseCheck { available, current_release, previous_release })
+}
+
+// the newest release later than the running one, or none when this is already the latest
+pub async fn check(http: &reqwest::Client, current: &str, previews: bool) -> Result<Option<Release>, String> {
+    check_all(http, current, previews).await.map(|c| c.available)
 }
 
 // downloads the release's file for this computer and unpacks it, telling progress 0 to 1 as it goes

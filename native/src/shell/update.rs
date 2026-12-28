@@ -19,6 +19,10 @@ pub(crate) struct UpdateState {
     checking: bool,
     last_manual: bool,
     available: Option<Release>,
+    current_release: Option<Release>,
+    previous_release: Option<Release>,
+    downgrading: bool,
+    pending_patch_notes: bool,
     progress: Option<f32>,
     ready: Option<Prepared>,
     note: Option<String>,
@@ -65,37 +69,45 @@ impl Shell {
 
     pub(crate) fn accept_update(&mut self, news: UpdateNews) {
         match news {
-            UpdateNews::Available(release) => {
+            UpdateNews::Checked { available, current, previous, manual } => {
                 self.update.checking = false;
-                self.update.note = None;
-                let snooze_until = self
-                    .settings
-                    .prefs
-                    .get("updates")
-                    .and_then(|u| u.get("snoozeUntil"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let snoozed = !self.update.last_manual && unix_now_secs() < snooze_until;
-                if !snoozed {
-                    let message = if release.notes.trim().is_empty() {
-                        format!("Cadenza {} is ready to install. You're currently on version {VERSION}.", release.version)
-                    } else {
-                        release.notes.clone()
-                    };
-                    self.alert = Some(Alert::news(
-                        format!("Cadenza {} is available", release.version),
-                        message,
-                        vec![AlertAction::InstallUpdate, AlertAction::UpdateLater, AlertAction::UpdateRemindLater],
-                    ));
+                self.update.current_release = current;
+                self.update.previous_release = previous;
+                if self.update.pending_patch_notes {
+                    self.update.pending_patch_notes = false;
+                    self.open_current_patch_notes_alert();
                 }
-                self.update.available = Some(release);
-            }
-            UpdateNews::UpToDate { manual } => {
-                self.update.checking = false;
-                self.update.note = manual.then(|| format!("You're on the newest version, {VERSION}."));
+                if let Some(release) = available {
+                    self.update.note = None;
+                    let snooze_until = self
+                        .settings
+                        .prefs
+                        .get("updates")
+                        .and_then(|u| u.get("snoozeUntil"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let snoozed = !self.update.last_manual && unix_now_secs() < snooze_until;
+                    if !snoozed && self.alert.is_none() {
+                        let message = if release.notes.trim().is_empty() {
+                            format!("Cadenza {} is ready to install. You're currently on version {VERSION}.", release.version)
+                        } else {
+                            release.notes.clone()
+                        };
+                        self.alert = Some(Alert::news(
+                            format!("Cadenza {} is available", release.version),
+                            message,
+                            vec![AlertAction::InstallUpdate, AlertAction::UpdateLater, AlertAction::UpdateRemindLater],
+                        ));
+                    }
+                    self.update.available = Some(release);
+                } else {
+                    self.update.available = None;
+                    self.update.note = manual.then(|| format!("You're on the newest version, {VERSION}."));
+                }
             }
             UpdateNews::CheckFailed { message, manual } => {
                 self.update.checking = false;
+                self.update.pending_patch_notes = false;
                 self.update.note = manual.then_some(message);
             }
             UpdateNews::Progress(p) => self.update.progress = Some(p),
@@ -106,17 +118,61 @@ impl Shell {
             }
             UpdateNews::Failed(message) => {
                 self.update.progress = None;
+                self.update.downgrading = false;
                 self.update.note = Some(message.clone());
                 self.alert = Some(Alert::problem("The update didn't finish", message, vec![AlertAction::Dismiss]));
             }
         }
     }
 
+    fn open_current_patch_notes_alert(&mut self) {
+        let notes = self
+            .update
+            .current_release
+            .as_ref()
+            .map(|r| r.notes.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("No release notes were published on GitHub for Cadenza v{VERSION} yet."));
+        self.alert = Some(Alert::news(
+            format!("Cadenza {VERSION} Patch Notes"),
+            notes,
+            vec![AlertAction::Dismiss],
+        ));
+    }
+
+    pub(crate) fn show_current_patch_notes(&mut self) {
+        if self.update.current_release.is_some() {
+            self.open_current_patch_notes_alert();
+        } else {
+            self.update.pending_patch_notes = true;
+            self.check_update(true);
+        }
+    }
+
+    pub(crate) fn downgrade_to_previous(&mut self) {
+        if self.update.progress.is_some() {
+            return;
+        }
+        let Some(prev) = self.update.previous_release.clone() else {
+            self.toast("No previous release found to downgrade to.".into());
+            return;
+        };
+        if prev.asset_url.is_none() {
+            let _ = cadenza_core::integrations::open_in_browser(&prev.page);
+            self.toast(format!("Opening Cadenza {} on GitHub Releases.", prev.version));
+            return;
+        }
+        self.update.downgrading = true;
+        self.update.progress = Some(0.0);
+        self.toast(format!("Downloading Cadenza {} for downgrade...", prev.version));
+        self.backend.download_update(prev);
+    }
+
     // downloads the update, then puts it in place and restarts into it
     pub(crate) fn install_update(&mut self) {
-        // On Windows, if CadenzaSetup.exe lives in %APPDATA%\Cadenza, hand off to it for a 1-click guided update
+        // On Windows, if CadenzaSetup.exe lives in %APPDATA%\Cadenza, hand off to it for a 1-click guided update (skip when downgrading)
         #[cfg(windows)]
-        if self.update.ready.is_none() && self.update.progress.is_none() && self.update.available.is_some() {
+        if !self.update.downgrading && self.update.ready.is_none() && self.update.progress.is_none() && self.update.available.is_some() {
             if let Some(appdata) = std::env::var_os("APPDATA") {
                 let setup = std::path::PathBuf::from(appdata).join("Cadenza").join("CadenzaSetup.exe");
                 if setup.exists() && std::process::Command::new(&setup).arg("--update").spawn().is_ok() {
@@ -126,6 +182,7 @@ impl Shell {
             }
         }
         if let Some(prepared) = self.update.ready.take() {
+            self.update.downgrading = false;
             match cadenza_core::updater::install(&prepared) {
                 Ok(()) => self.window_request = Some(super::WindowRequest::Quit),
                 Err(message) => {
@@ -147,6 +204,7 @@ impl Shell {
             self.toast("There's no download for this computer yet, so the release page is open in your browser.".into());
             return;
         }
+        self.update.downgrading = false;
         self.update.progress = Some(0.0);
         self.toast(format!("Downloading Cadenza {}...", release.version));
         self.backend.download_update(release);
@@ -161,6 +219,12 @@ pub(super) fn section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         } else {
             shell.check_update(true);
         }
+    }
+    if ui.clicked(id("upd-notes")) {
+        shell.show_current_patch_notes();
+    }
+    if ui.clicked(id("upd-downgrade")) {
+        shell.downgrade_to_previous();
     }
     let auto = auto_update_check(&shell.settings);
     let previews = pref_bool(&shell.settings, &["updates", "previews"], false);
@@ -181,6 +245,7 @@ pub(super) fn section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         (None, None) if state.checking => ("Checking...".to_string(), "Checking"),
         (None, None) => (state.note.clone().unwrap_or_else(|| format!("You're on version {VERSION}")), "Check now"),
     };
+    let prev_ver = state.previous_release.as_ref().map(|r| r.version.clone());
     let head = row()
         .w_full()
         .px(14.0)
@@ -190,8 +255,49 @@ pub(super) fn section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         .child(light_badge("cadenza"))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text(format!("Cadenza {VERSION}"), bold(14.0, TEXT))).child(text(line, font(12.5, TEXT_SECONDARY).lines(2))))
         .child(action_pill(ui, id("upd-check"), button, false, shell.update.available.is_some()));
+
+    let notes_row = row()
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(12.0)
+        .align_center()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(format!("Patch notes (v{VERSION})"), bold(13.5, TEXT)))
+                .child(text("View what's new in your installed version", font(12.0, TEXT_SECONDARY))),
+        )
+        .child(action_pill(ui, id("upd-notes"), "Read notes", false, false));
+
+    let mut card = card_group()
+        .child(head)
+        .child(row_divider())
+        .child(notes_row);
+
+    if let Some(pv) = prev_ver {
+        let downgrade_row = row()
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(12.0)
+            .align_center()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(format!("Downgrade to v{pv}"), bold(13.5, TEXT)))
+                    .child(text("Roll back to the previous release if you hit an issue", font(12.0, TEXT_SECONDARY))),
+            )
+            .child(action_pill(ui, id("upd-downgrade"), "Downgrade", true, false));
+        card = card.child(row_divider()).child(downgrade_row);
+    }
+
     col()
         .w_full()
         .child(section_title("Updates"))
-        .child(card_group().child(head).child(row_divider()).child(r_auto).child(row_divider()).child(r_prev))
+        .child(card.child(row_divider()).child(r_auto).child(row_divider()).child(r_prev))
 }

@@ -258,11 +258,11 @@ impl Player {
                         return;
                     }
                 }
-                while dec_secs() < target - 0.015 {
+                while dec_secs() < target {
                     if source.dropped() || source.failed() {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(6));
+                    std::thread::sleep(Duration::from_millis(4));
                 }
                 if !source.dropped() {
                     let _ = commands.send(Command::SwapReady {

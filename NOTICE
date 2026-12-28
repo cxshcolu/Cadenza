@@ -1,11 +1,14 @@
 Cadenza — Open-Source Attributions & Notices
 =============================================
 
+Copyright (C) 2026 cxshcolu
+
 Cadenza is free, open-source software licensed under the GNU General Public License v3.0
 (see LICENSE). No features are placed behind paywalls.
 
-Project Repository:
-- https://github.com/cxshcolu/Cadenza
+Project Repositories:
+- Cadenza Desktop: https://github.com/cxshcolu/Cadenza
+- Cadenza Mobile:  https://github.com/cxshcolu/Cadenza-App
 
 Core Open-Source Libraries & Technologies:
 - Rust (https://www.rust-lang.org)
