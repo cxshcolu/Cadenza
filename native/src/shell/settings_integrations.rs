@@ -163,8 +163,10 @@ fn hub_card<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str, title: &'sta
         .child(icon("chevron", 15.0, TEXT_SECONDARY))
 }
 
-fn discord_client_missing(shell: &Shell) -> bool {
-    option_env!("DISCORD_CLIENT_ID").is_none() && pref_str(&shell.settings, &["integrations", "discord", "clientId"], "").trim().is_empty()
+const DEFAULT_DISCORD_CLIENT_ID: &str = "1584181067437580381";
+
+fn discord_client_missing(_shell: &Shell) -> bool {
+    false
 }
 
 fn discord_client_id(shell: &Shell) -> String {
@@ -175,7 +177,8 @@ fn discord_client_id(shell: &Shell) -> String {
         option_env!("DISCORD_CLIENT_ID")
             .map(str::to_string)
             .or_else(|| std::env::var("DISCORD_CLIENT_ID").ok())
-            .unwrap_or_default()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_string())
     }
 }
 

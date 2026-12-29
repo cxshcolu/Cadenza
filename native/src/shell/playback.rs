@@ -340,6 +340,11 @@ impl Shell {
         self.video_offset_secs = 0.0;
         self.video_ready_at = None;
         self.video_qualities.clear();
+        // Prioritize Animated Cover immediately when enabled so it starts playing right away
+        if !self.hidden && !self.restricted && animated_covers_enabled(&self.settings) {
+            let hq = canvas_high_quality(&self.settings);
+            self.backend.canvas(song.clone(), hq);
+        }
         // Always fetch lyrics even while unfocused/minimized so lyrics are ready immediately
         self.backend.lyrics(song.clone(), crate::backend::LyricsPick::Usual);
         self.lyrics = LyricsState::Finding;
@@ -351,7 +356,6 @@ impl Shell {
             self.bg_media_pending = false;
             let hq = canvas_high_quality(&self.settings);
             if animated_covers_enabled(&self.settings) {
-                self.backend.canvas(song.clone(), hq);
                 if let Some(next_song) = self.queue.get(self.index + 1).cloned() {
                     self.backend.canvas(next_song, hq);
                 }
@@ -767,8 +771,8 @@ impl Shell {
             }
             self.toast("Sleep timer finished. Playback paused.".into());
         }
-        // the steered phone plays and scrobbles for itself, and nothing here is playing meanwhile
-        if self.steer.is_some() {
+        // the steered phone (or Cadenza Connect remote device) plays and scrobbles for itself — never auto-advance or stall-skip locally!
+        if self.steer.is_some() || self.connect_is_remote() {
             return;
         }
         self.player.set_crossfade(if self.repeat || self.sleep_timer.is_end_of_song() { 0.0 } else { crossfade_secs(&self.settings) });

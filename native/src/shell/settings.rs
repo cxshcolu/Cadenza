@@ -2341,12 +2341,43 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .child(row_divider())
         .child(r_sc);
 
+    let t_mode = pref_str(&shell.settings, &["playback", "transition"], "gapless");
+    let t_secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0);
+    let t_sub = match t_mode {
+        "crossfade" => format!("Crossfade · {}s", t_secs.round() as i32),
+        "quick" => "Quick Mix · 2.5s".to_string(),
+        "smooth" => "Smooth Fade · 8s".to_string(),
+        "vinyl" => "Vinyl Cut · 0.8s".to_string(),
+        _ => "Gapless".to_string(),
+    };
+    let open_tr = id("pb-open-transition");
+    if ui.clicked(open_tr) {
+        shell.settings_ui.category = Category::AudioLab;
+        shell.settings_ui.audio_lab_sub = Some("transition");
+    }
+    let open_qual = id("pb-open-quality");
+    if ui.clicked(open_qual) {
+        shell.settings_ui.category = Category::AudioLab;
+        shell.settings_ui.audio_lab_sub = Some("quality");
+    }
+    let open_np = id("pb-open-nowplaying");
+    if ui.clicked(open_np) {
+        shell.settings_ui.category = Category::NowPlaying;
+    }
+    let _ = transition;
+    let related = card_group()
+        .child(lab_hub_card(ui, open_tr, "shuffle", "Transition", t_sub, t_mode != "gapless", None))
+        .child(row_divider())
+        .child(lab_hub_card(ui, open_qual, "sparkles", "Audio Quality", "FLAC, Opus & stream bitrate", false, None))
+        .child(row_divider())
+        .child(lab_hub_card(ui, open_np, "lyrics", "Now playing", "Lyrics, canvas & visualizer", false, None));
+
     col()
         .w_full()
         .child(page_title("Playback"))
         .child(pb_group)
-        .child(section_title("Transition"))
-        .child(transition)
+        .child(section_title("Related"))
+        .child(related)
         .child(section_title("Skipping & Recovery"))
         .child(card_group().child(r_sil).child(row_divider()).child(r_fail).child(row_divider()).child(r_to))
 }

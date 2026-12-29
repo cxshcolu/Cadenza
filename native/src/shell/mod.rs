@@ -271,6 +271,7 @@ pub struct Shell {
     pub(crate) connect_last_pub_song: String,
     pub(crate) connect_last_pub_playing: bool,
     pub(crate) connect_last_pub_pos_ms: i64,
+    pub(crate) connect_hydrated_last_played: bool,
     mirror_pushed_at: f32,
     mirror_sig: u64,
     home: Home,
@@ -501,6 +502,7 @@ impl Shell {
             connect_last_pub_song: String::new(),
             connect_last_pub_playing: false,
             connect_last_pub_pos_ms: 0,
+            connect_hydrated_last_played: false,
             mirror_pushed_at: -10.0,
             mirror_sig: 0,
             home: Home::new(gpu, renderer)?,
@@ -576,13 +578,17 @@ impl Shell {
         let now_local = Self::unix_now_ms();
         let now_server = self.connect_now_ms();
         let song_id = s.song_json.as_ref().map(|x| x.id.as_str()).unwrap_or("");
-        let elapsed = if s.is_playing {
-            (now_server - s.updated_at).clamp(0, 25_000)
+        // Realtime WS arrives in ~70ms — use position_ms directly to be 100% immune to PC/Phone clock skew!
+        let incoming_ms = if from_ws {
+            (s.position_ms + if s.is_playing { 70 } else { 0 }) as f64
         } else {
-            0
+            let elapsed = if s.is_playing {
+                (now_server - s.updated_at).clamp(0, 25_000)
+            } else {
+                0
+            };
+            (s.position_ms + elapsed) as f64
         };
-        let ws_comp = if from_ws && s.is_playing { 70 } else { 0 };
-        let incoming_ms = (s.position_ms + elapsed + ws_comp) as f64;
         let song_changed = song_id != self.connect_anchor_song;
         let play_changed = s.is_playing != self.connect_anchor_playing;
 
@@ -930,6 +936,7 @@ impl Shell {
         });
         self.backend.connect_publish(payload);
 
+        // Keep optimistic is_playing=false until Mobile's live WS state confirms playback so lyrics don't race ahead while Mobile buffers
         let transferred = cadenza_core::supabase::LiveSession {
             active_device_id: target.device_id.clone(),
             active_device_name: target.device_name.clone(),
@@ -938,7 +945,7 @@ impl Shell {
             queue_json: queue_slice,
             queue_index: safe_idx as i64,
             position_ms: pos_ms,
-            is_playing: true,
+            is_playing: false,
             volume: 1.0,
             updated_at: now_ms,
             command_seq: next_seq,
@@ -963,7 +970,7 @@ impl Shell {
         let Some(ref cur) = self.current else { return };
         let is_playing = self.playing();
         let am_active = self.connect_session.as_ref().is_some_and(|s| s.active_device_id == self.connect_device_id());
-        if !is_playing && !am_active {
+        if !is_playing && !(am_active && self.player.has_song()) {
             return;
         }
         let pos_ms = (self.position() * 1000.0) as i64;
@@ -1003,17 +1010,23 @@ impl Shell {
         let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
         match action {
             "play" => {
-                if !self.playing() {
-                    self.toggle_play();
-                }
+                self.resume_or_retry();
             }
             "pause" => {
-                if self.playing() {
-                    self.toggle_play();
+                self.player.set_paused(true);
+            }
+            "next" => {
+                if self.index + 1 < self.queue.len() {
+                    self.play_index(self.index + 1);
                 }
             }
-            "next" => self.next(),
-            "prev" => self.previous(),
+            "prev" => {
+                if self.player.position() > 3.0 || self.index == 0 {
+                    self.seek_here(0.0);
+                } else {
+                    self.play_index(self.index - 1);
+                }
+            }
             "jump" => {
                 if let Some(idx) = cmd.get("queue_index").and_then(|v| v.as_u64()) {
                     let i = idx as usize;
@@ -1024,7 +1037,37 @@ impl Shell {
             }
             "seek" => {
                 if let Some(ms) = cmd.get("position_ms").and_then(|v| v.as_i64()) {
-                    self.seek(ms as f64 / 1000.0);
+                    let clamped_ms = ms.max(0);
+                    self.seek_here((clamped_ms as f64) / 1000.0);
+                    // Broadcast the exact target seek timestamp immediately so the audio thread's
+                    // pre-seek position can never bounce back to the remote device!
+                    let uid = settings_prefs::registered_id(&self.settings);
+                    if !uid.is_empty() {
+                        if let Some(ref cur) = self.current {
+                            let now_ms = self.connect_now_ms();
+                            let queue_slice: Vec<_> = self.queue.iter().take(30).cloned().collect();
+                            let safe_idx = self.index.min(queue_slice.len().saturating_sub(1));
+                            let payload = serde_json::json!({
+                                "userid": uid,
+                                "active_device_id": self.connect_device_id(),
+                                "active_device_name": self.connect_device_name(),
+                                "active_platform": "desktop",
+                                "song_json": cur,
+                                "queue_json": queue_slice,
+                                "queue_index": safe_idx,
+                                "position_ms": clamped_ms,
+                                "is_playing": self.playing(),
+                                "volume": self.player.volume(),
+                                "updated_at": now_ms,
+                            });
+                            let mut ws_state = payload.clone();
+                            ws_state["kind"] = serde_json::json!("state");
+                            self.backend.connect_broadcast(ws_state);
+                            self.backend.connect_publish(payload);
+                            self.connect_pub_at = self.clock_at;
+                            self.connect_last_pub_pos_ms = clamped_ms;
+                        }
+                    }
                 }
             }
             "volume" => {
@@ -1714,9 +1757,15 @@ impl Shell {
                                     self.queue = vec![remote_song.clone()];
                                     self.index = 0;
                                 }
-                                if song_changed {
+                                if settings_prefs::animated_covers_enabled(&self.settings)
+                                    && self.canvas.as_ref().is_none_or(|c| c.song_id() != remote_song.id)
+                                {
+                                    let hq = settings_prefs::canvas_high_quality(&self.settings);
+                                    self.backend.canvas(remote_song.clone(), hq);
+                                }
+                                if song_changed || matches!(self.lyrics, LyricsState::Nothing) {
                                     self.lyrics = LyricsState::Finding;
-                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Auto);
+                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Usual);
                                 }
                             }
                             self.connect_session = session;
@@ -1726,8 +1775,39 @@ impl Shell {
                     if is_me && (now_ms - s.command_seq).abs() < 25_000 {
                         if let Some(cmd) = s.pending_command.clone() {
                             if self.connect_claim_cmd(&cmd, s.command_seq) {
+                                let is_seek = cmd.get("action").and_then(|v| v.as_str()) == Some("seek");
                                 self.handle_connect_command(cmd);
-                                self.connect_pub_at = -10.0;
+                                if !is_seek {
+                                    self.connect_pub_at = -10.0;
+                                }
+                            }
+                        }
+                    }
+                    // On cold startup (nothing playing locally yet), hydrate last-played song/queue from cloud
+                    // so both Desktop and Mobile stay in sync on what was last played!
+                    if !self.connect_hydrated_last_played && !self.playing() && !self.player.has_song() {
+                        self.connect_hydrated_last_played = true;
+                        if let Some(ref last_song) = s.song_json {
+                            let changed = self.current.as_ref().map(|c| c.id.as_str()) != Some(last_song.id.as_str());
+                            if changed {
+                                self.current = Some(last_song.clone());
+                                if !s.queue_json.is_empty() {
+                                    self.queue = s.queue_json.clone();
+                                    self.index = (s.queue_index.max(0) as usize).min(self.queue.len().saturating_sub(1));
+                                } else {
+                                    self.queue = vec![last_song.clone()];
+                                    self.index = 0;
+                                }
+                                let pos_secs = (s.position_ms.max(0) as f64) / 1000.0;
+                                if pos_secs > 1.0 {
+                                    self.play.seek_on_load = Some((last_song.id.clone(), pos_secs));
+                                }
+                                if settings_prefs::animated_covers_enabled(&self.settings) {
+                                    let hq = settings_prefs::canvas_high_quality(&self.settings);
+                                    self.backend.canvas(last_song.clone(), hq);
+                                }
+                                self.lyrics = LyricsState::Finding;
+                                self.backend.lyrics(last_song.clone(), crate::backend::LyricsPick::Usual);
                             }
                         }
                     }
@@ -1739,18 +1819,26 @@ impl Shell {
             Reply::ConnectRealtime { payload, clock_offset_ms } => {
                 self.connect_clock_offset_ms = clock_offset_ms;
                 let my_id = self.connect_device_id();
+                let now_ms = self.connect_now_ms();
                 let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                 if kind == "cmd" {
                     let target = payload.get("target_device_id").and_then(|v| v.as_str()).unwrap_or("");
                     let seq = payload.get("command_seq").and_then(|v| v.as_i64()).unwrap_or(0);
                     if target == my_id && self.connect_claim_cmd(&payload, seq) {
+                        let is_seek = payload.get("action").and_then(|v| v.as_str()) == Some("seek");
                         self.handle_connect_command(payload);
                         // Immediately push updated state back so the remote UI snaps in sync
-                        self.connect_pub_at = -10.0;
+                        if !is_seek {
+                            self.connect_pub_at = -10.0;
+                        }
                     }
                 } else if kind == "state" {
                     if let Ok(s) = serde_json::from_value::<cadenza_core::supabase::LiveSession>(payload) {
                         if !s.active_device_id.is_empty() && s.active_device_id != my_id {
+                            let same_song = s.song_json.as_ref().map(|x| x.id.as_str()) == Some(self.connect_anchor_song.as_str());
+                            if now_ms < self.connect_optimistic_until_ms && same_song {
+                                return;
+                            }
                             // Realtime WebSocket state is always live — never drop it due to cross-device clock skew!
                             self.connect_last_applied_at = s.updated_at;
                             self.connect_last_ws_local_ms = Self::unix_now_ms();
@@ -1768,9 +1856,15 @@ impl Shell {
                                     self.queue = vec![remote_song.clone()];
                                     self.index = 0;
                                 }
-                                if song_changed {
+                                if settings_prefs::animated_covers_enabled(&self.settings)
+                                    && self.canvas.as_ref().is_none_or(|c| c.song_id() != remote_song.id)
+                                {
+                                    let hq = settings_prefs::canvas_high_quality(&self.settings);
+                                    self.backend.canvas(remote_song.clone(), hq);
+                                }
+                                if song_changed || matches!(self.lyrics, LyricsState::Nothing) {
                                     self.lyrics = LyricsState::Finding;
-                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Auto);
+                                    self.backend.lyrics(remote_song.clone(), crate::backend::LyricsPick::Usual);
                                 }
                             }
                             self.connect_session = Some(s);
@@ -1880,6 +1974,7 @@ impl Shell {
         self.pump_mcp();
         self.tick_playback(time);
         self.tick_clock(time);
+        self.connect_publish_if_due(time);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_mpris();
         #[cfg(any(target_os = "linux", windows))]
@@ -2060,16 +2155,24 @@ impl Shell {
         }
     }
 
-    // whether hidden window ticks are needed at all — sleep completely when paused with no timer so background CPU stays near 0%
+    // whether hidden window ticks are needed — keep lightweight background tick alive when signed in for Cadenza Connect
     pub fn needs_background(&self) -> bool {
-        self.playing() || self.buffering() || self.play.want_now.is_some() || self.sleep_timer.is_running()
+        self.playing()
+            || self.buffering()
+            || self.play.want_now.is_some()
+            || self.sleep_timer.is_running()
+            || !settings_prefs::registered_id(&self.settings).is_empty()
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
     pub fn next_wakeup(&self, ui: &Ui, viewport_h: f32, time: f32) -> Option<Duration> {
         if self.restricted && !(self.video_mode && self.full_open && !self.hidden) {
-            // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
-            if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
+            // while unfocused with background restriction on, skip decorative animations and tick slowly when playing or signed in for Cadenza Connect
+            if self.playing()
+                || self.sleep_timer.is_running()
+                || self.toast.is_some()
+                || !settings_prefs::registered_id(&self.settings).is_empty()
+            {
                 return Some(Duration::from_secs(1));
             }
             return None;
@@ -2399,6 +2502,7 @@ impl Shell {
         self.player.set_meter_active(meter_for_lab || meter_for_fp || meter_for_home);
         self.tick_playback(time);
         self.tick_clock(time);
+        self.connect_publish_if_due(time);
         if self.mini_player {
             mini_player::clicks(self, ui);
             scene.background = BG;

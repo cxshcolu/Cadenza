@@ -720,9 +720,14 @@ tokio::spawn(async move {
                                 tick_count = tick_count.wrapping_add(1);
                                 let s = lib_c.get_settings().await;
                                 let uid = crate::shell::settings_prefs::registered_id(&s);
-                                if uid.is_empty() {
-                                    continue;
-                                }
+                                let guest_uid = crate::shell::settings_prefs::guest_id(&s);
+                                let presence_uid = if !uid.is_empty() {
+                                    uid.clone()
+                                } else if !guest_uid.is_empty() {
+                                    guest_uid
+                                } else {
+                                    format!("anon_{}", crate::shell::settings_prefs::pref_str(&s, &["telemetry", "installId"], "desktop"))
+                                };
                                 let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) else {
                                     continue;
                                 };
@@ -741,15 +746,21 @@ tokio::spawn(async move {
                                     .ok()
                                     .filter(|n| !n.trim().is_empty())
                                     .unwrap_or_else(|| "Windows PC".to_string());
-                                if tick_count % 3 == 1 {
-                                    let _ = cadenza_core::supabase::heartbeat_device(&http_c, &cfg, &uid, &dev_id, &dev_name).await;
+                                let local_now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                                let offset = clk_c.load(std::sync::atomic::Ordering::Relaxed);
+                                let srv_now = local_now + offset;
+                                // Send presence heartbeat for both signed-in (CD-*) and guest (GCD-*) users so live active counts stay accurate
+                                if tick_count % 2 == 1 {
+                                    let _ = cadenza_core::supabase::heartbeat_device(&http_c, &cfg, &presence_uid, &dev_id, &dev_name, srv_now).await;
+                                }
+                                if uid.is_empty() {
+                                    continue;
                                 }
                                 let (devs, sess) = tokio::join!(
-                                    cadenza_core::supabase::fetch_online_devices(&http_c, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_online_devices(&http_c, &cfg, &uid, srv_now),
                                     cadenza_core::supabase::fetch_live_session(&http_c, &cfg, &uid),
                                 );
                                 if let (Ok(devices), Ok(session)) = (devs, sess) {
-                                    let offset = clk_c.load(std::sync::atomic::Ordering::Relaxed);
                                     if out_c.send(Reply::ConnectState { devices, session, clock_offset_ms: offset }).is_ok() {
                                         wk_c();
                                     }

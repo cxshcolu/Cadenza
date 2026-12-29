@@ -12,6 +12,8 @@ use std::time::Duration;
 
 pub const SUPABASE_OAUTH_PORT: u16 = 48272;
 pub const SUPABASE_OAUTH_REDIRECT: &str = "http://127.0.0.1:48272/callback";
+pub const DEFAULT_SUPABASE_URL: &str = "https://thukoekyxdviyxwtwlvw.supabase.co";
+pub const DEFAULT_SUPABASE_ANON_KEY: &str = "sb_publishable_iOItuLYUXSVo52GAS2XLUA_NCbTIJ_v";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +30,8 @@ impl SupabaseConfig {
             option_env!("SUPABASE_URL")
                 .map(str::to_string)
                 .or_else(|| std::env::var("SUPABASE_URL").ok())
-                .unwrap_or_default()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SUPABASE_URL.to_string())
                 .trim()
                 .trim_end_matches('/')
                 .to_string()
@@ -39,7 +42,8 @@ impl SupabaseConfig {
             option_env!("SUPABASE_ANON_KEY")
                 .map(str::to_string)
                 .or_else(|| std::env::var("SUPABASE_ANON_KEY").ok())
-                .unwrap_or_default()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SUPABASE_ANON_KEY.to_string())
                 .trim()
                 .to_string()
         };
@@ -894,6 +898,7 @@ pub async fn delete_cloud_playlist(
         .patch(format!("{}/rest/v1/user_playlists", cfg.url))
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
         .query(&[("id", format!("eq.{playlist_id}")), ("userid", format!("eq.{userid}"))])
         .json(&serde_json::json!({ "deleted_at": now }))
         .timeout(Duration::from_secs(10));
@@ -902,7 +907,19 @@ pub async fn delete_cloud_playlist(
     }
     let resp = req.send().await.map_err(|e| format!("Playlist delete failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("Playlist delete returned HTTP {}", resp.status().as_u16()));
+        let mut del = http
+            .delete(format!("{}/rest/v1/user_playlists", cfg.url))
+            .header("apikey", &cfg.anon_key)
+            .header("Prefer", "return=minimal")
+            .query(&[("id", format!("eq.{playlist_id}")), ("userid", format!("eq.{userid}"))])
+            .timeout(Duration::from_secs(10));
+        if cfg.anon_key.starts_with("eyJ") {
+            del = del.header("Authorization", format!("Bearer {}", cfg.anon_key));
+        }
+        let dresp = del.send().await.map_err(|e| format!("Playlist hard delete failed: {e}"))?;
+        if !dresp.status().is_success() {
+            return Err(format!("Playlist delete returned HTTP {}", dresp.status().as_u16()));
+        }
     }
     Ok(())
 }
@@ -1229,13 +1246,14 @@ pub async fn heartbeat_device(
     userid: &str,
     device_id: &str,
     device_name: &str,
+    now_ms: i64,
 ) -> Result<(), String> {
     let row = serde_json::json!({
         "device_id": device_id,
         "userid": userid,
         "device_name": device_name,
         "platform": current_platform(),
-        "last_seen_at": chrono::Utc::now().timestamp_millis(),
+        "last_seen_at": now_ms,
     });
     let mut req = http
         .post(format!("{}/rest/v1/user_devices?on_conflict=device_id", cfg.url))
@@ -1258,8 +1276,9 @@ pub async fn fetch_online_devices(
     http: &reqwest::Client,
     cfg: &SupabaseConfig,
     userid: &str,
+    now_ms: i64,
 ) -> Result<Vec<OnlineDevice>, String> {
-    let cutoff = chrono::Utc::now().timestamp_millis() - 90_000;
+    let cutoff = now_ms - 30_000;
     let mut req = http
         .get(format!("{}/rest/v1/user_devices", cfg.url))
         .header("apikey", &cfg.anon_key)

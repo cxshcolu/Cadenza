@@ -135,8 +135,29 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
         .unwrap_or("");
 
     let speakers = steered.is_none() && !shell.play_on.outputs.is_empty();
-    if !devices.is_empty() || !cloud_devs.is_empty() || steered.is_some() || cloud_remote {
-        body.push(section("Play on"));
+    let show_connect_section = !devices.is_empty() || !cloud_devs.is_empty() || steered.is_some() || cloud_remote;
+    if show_connect_section {
+        let accent = crate::theme::ACCENT;
+        let beta_pill = row()
+            .px(6.0)
+            .py(1.5)
+            .radius(5.0)
+            .bg(accent.with_alpha(0.18))
+            .child(text("BETA", bold(9.5, accent)));
+        let header = col()
+            .w_full()
+            .gap(2.0)
+            .px(4.0)
+            .margin(4.0, 0.0, 0.0, 0.0)
+            .child(
+                row()
+                    .gap(7.0)
+                    .align_center()
+                    .child(text("Cadenza Connect", bold(12.5, TEXT)))
+                    .child(beta_pill),
+            )
+            .child(text("Beta: may cause desync, delays, or unexpected bugs.", font(11.0, MUTED)));
+        body.push(header);
         let here_picked = steered.is_none() && !cloud_remote;
         let here_detail = match (here_picked, output) {
             (false, _) => "Tap to switch audio here".to_string(),
@@ -173,7 +194,7 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
 
     let volume_h = if steered.as_ref().is_some_and(|(_, _, says)| !says) { 0.0 } else { 108.0 };
     let total_targets = devices.len() + cloud_devs.len();
-    let devices_h = if total_targets > 0 || steered.is_some() || cloud_remote { 34.0 + ROW_H * (total_targets + 1) as f32 } else { 0.0 };
+    let devices_h = if show_connect_section { 54.0 + ROW_H * (total_targets + 1) as f32 } else { 0.0 };
     let speakers_h = if speakers { 34.0 + ROW_H * (shell.play_on.outputs.len() + 1) as f32 } else { 0.0 };
     let body_gaps = body.len().saturating_sub(1) as f32 * 10.0;
     let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + devices_h + speakers_h + body_gaps;
