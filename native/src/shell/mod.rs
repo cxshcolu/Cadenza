@@ -256,11 +256,17 @@ pub struct Shell {
     // Cadenza Connect (Spotify-style cloud output switcher & remote control)
     pub(crate) connect_devices: Vec<cadenza_core::supabase::OnlineDevice>,
     pub(crate) connect_session: Option<cadenza_core::supabase::LiveSession>,
-    pub(crate) connect_last_cmd_seq: i64,
+    pub(crate) connect_cmd_counter: u64,
+    pub(crate) connect_handled_cmds: HashSet<String>,
     pub(crate) connect_transfer_lock_until_ms: i64,
     pub(crate) connect_optimistic_until_ms: i64,
     pub(crate) connect_last_applied_at: i64,
     pub(crate) connect_clock_offset_ms: i64,
+    pub(crate) connect_last_ws_local_ms: i64,
+    pub(crate) connect_anchor_song: String,
+    pub(crate) connect_anchor_playing: bool,
+    pub(crate) connect_anchor_pos_ms: f64,
+    pub(crate) connect_anchor_local_ms: i64,
     pub(crate) connect_pub_at: f32,
     pub(crate) connect_last_pub_song: String,
     pub(crate) connect_last_pub_playing: bool,
@@ -480,11 +486,17 @@ impl Shell {
             downloaded_ids: HashSet::new(),
             connect_devices: Vec::new(),
             connect_session: None,
-            connect_last_cmd_seq: Self::unix_now_ms() - 5000,
+            connect_cmd_counter: 0,
+            connect_handled_cmds: HashSet::new(),
             connect_transfer_lock_until_ms: 0,
             connect_optimistic_until_ms: 0,
             connect_last_applied_at: 0,
             connect_clock_offset_ms: 0,
+            connect_last_ws_local_ms: 0,
+            connect_anchor_song: String::new(),
+            connect_anchor_playing: false,
+            connect_anchor_pos_ms: 0.0,
+            connect_anchor_local_ms: 0,
             connect_pub_at: -10.0,
             connect_last_pub_song: String::new(),
             connect_last_pub_playing: false,
@@ -560,18 +572,63 @@ impl Shell {
         self.connect_session.as_ref().map(|s| s.active_device_name.clone())
     }
 
+    fn connect_absorb_remote_clock(&mut self, s: &cadenza_core::supabase::LiveSession, force_snap: bool, from_ws: bool) {
+        let now_local = Self::unix_now_ms();
+        let now_server = self.connect_now_ms();
+        let song_id = s.song_json.as_ref().map(|x| x.id.as_str()).unwrap_or("");
+        let elapsed = if s.is_playing {
+            (now_server - s.updated_at).clamp(0, 25_000)
+        } else {
+            0
+        };
+        let ws_comp = if from_ws && s.is_playing { 70 } else { 0 };
+        let incoming_ms = (s.position_ms + elapsed + ws_comp) as f64;
+        let song_changed = song_id != self.connect_anchor_song;
+        let play_changed = s.is_playing != self.connect_anchor_playing;
+
+        if force_snap || self.connect_anchor_local_ms == 0 || song_changed || play_changed {
+            self.connect_anchor_song = song_id.to_string();
+            self.connect_anchor_playing = s.is_playing;
+            self.connect_anchor_pos_ms = incoming_ms;
+            self.connect_anchor_local_ms = now_local;
+            return;
+        }
+        let cur_ms = if self.connect_anchor_playing {
+            self.connect_anchor_pos_ms + (now_local - self.connect_anchor_local_ms).clamp(0, 30_000) as f64
+        } else {
+            self.connect_anchor_pos_ms
+        };
+        let drift = incoming_ms - cur_ms;
+        if drift.abs() > 1400.0 {
+            self.connect_anchor_pos_ms = incoming_ms;
+            self.connect_anchor_local_ms = now_local;
+        } else if drift.abs() > 180.0 {
+            self.connect_anchor_pos_ms = cur_ms + drift * 0.30;
+            self.connect_anchor_local_ms = now_local;
+        }
+    }
+
     pub(crate) fn connect_remote_position(&self) -> Option<f64> {
         if !self.connect_is_remote() {
             return None;
         }
         let s = self.connect_session.as_ref()?;
-        let elapsed = if s.is_playing {
-            (self.connect_now_ms() - s.updated_at).clamp(0, 25_000)
+        let dur_ms = s.song_json.as_ref().and_then(|x| x.duration).map(|d| d as f64 * 1000.0).unwrap_or(99_999_999.0);
+        let pos_ms = if self.connect_anchor_local_ms > 0 {
+            if self.connect_anchor_playing {
+                self.connect_anchor_pos_ms + (Self::unix_now_ms() - self.connect_anchor_local_ms).clamp(0, 30_000) as f64
+            } else {
+                self.connect_anchor_pos_ms
+            }
         } else {
-            0
+            let elapsed = if s.is_playing {
+                (self.connect_now_ms() - s.updated_at).clamp(0, 25_000)
+            } else {
+                0
+            };
+            (s.position_ms + elapsed) as f64
         };
-        let dur_ms = s.song_json.as_ref().and_then(|x| x.duration).map(|d| d * 1000).unwrap_or(99_999_999);
-        Some(((s.position_ms + elapsed).clamp(0, dur_ms)) as f64 / 1000.0)
+        Some((pos_ms.clamp(0.0, dur_ms)) / 1000.0)
     }
 
     pub(crate) fn connect_remote_duration(&self) -> Option<f64> {
@@ -580,6 +637,29 @@ impl Shell {
         }
         let s = self.connect_session.as_ref()?;
         s.song_json.as_ref().and_then(|x| x.duration).map(|d| d as f64)
+    }
+
+    fn connect_new_cmd_id(&mut self, now_ms: i64) -> String {
+        self.connect_cmd_counter = self.connect_cmd_counter.wrapping_add(1);
+        format!("{}_{}_{}", self.connect_device_id(), self.connect_cmd_counter, now_ms)
+    }
+
+    fn connect_claim_cmd(&mut self, cmd: &serde_json::Value, fallback_seq: i64) -> bool {
+        let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let id = cmd
+            .get("cmd_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{fallback_seq}_{action}"));
+        if self.connect_handled_cmds.contains(&id) {
+            return false;
+        }
+        if self.connect_handled_cmds.len() > 80 {
+            self.connect_handled_cmds.clear();
+        }
+        self.connect_handled_cmds.insert(id);
+        true
     }
 
     pub(crate) fn connect_send_volume(&mut self, vol: f32) {
@@ -591,11 +671,11 @@ impl Shell {
         let v = vol.clamp(0.0, 1.0);
         let now_ms = self.connect_now_ms();
         let next_seq = now_ms;
-        self.connect_last_cmd_seq = next_seq;
+        let cmd_id = self.connect_new_cmd_id(now_ms);
         self.connect_optimistic_until_ms = now_ms + 1800;
-        self.connect_last_applied_at = now_ms;
         let cmd = serde_json::json!({
             "kind": "cmd",
+            "cmd_id": cmd_id,
             "target_device_id": remote.active_device_id,
             "command_seq": next_seq,
             "action": "volume",
@@ -637,12 +717,12 @@ impl Shell {
         }
         let now_ms = self.connect_now_ms();
         let next_seq = now_ms;
-        self.connect_last_cmd_seq = next_seq;
+        let cmd_id = self.connect_new_cmd_id(now_ms);
         self.connect_optimistic_until_ms = now_ms + 1800;
-        self.connect_last_applied_at = now_ms;
 
         let mut cmd = serde_json::json!({
             "kind": "cmd",
+            "cmd_id": cmd_id,
             "target_device_id": remote.active_device_id,
             "command_seq": next_seq,
             "action": action,
@@ -721,6 +801,8 @@ impl Shell {
             sess.is_playing = new_playing;
             sess.updated_at = now_ms;
             sess.command_seq = next_seq;
+            let snap = sess.clone();
+            self.connect_absorb_remote_clock(&snap, true, true);
         }
     }
 
@@ -734,8 +816,9 @@ impl Shell {
         let my_name = self.connect_device_name();
         let now_ms = self.connect_now_ms();
         let next_seq = now_ms;
-        self.connect_last_cmd_seq = next_seq;
         self.connect_transfer_lock_until_ms = 0;
+        self.connect_optimistic_until_ms = now_ms + 1800;
+        self.connect_last_applied_at = 0;
         let (song_opt, queue, idx, pos_ms) = if let Some(ref r) = remote {
             let elapsed = if r.is_playing {
                 (now_ms - r.updated_at).clamp(0, 20_000)
@@ -768,17 +851,35 @@ impl Shell {
         self.backend.connect_broadcast(ws_state);
         self.backend.connect_publish(payload);
         self.connect_session = None;
-        if !queue.is_empty() {
+        let target_secs = (pos_ms.max(0) as f64) / 1000.0;
+        let target_id = if !queue.is_empty() {
+            queue[idx.min(queue.len().saturating_sub(1))].id.clone()
+        } else {
+            song_opt.as_ref().map(|s| s.id.clone()).unwrap_or_default()
+        };
+        if !target_id.is_empty() && self.current.as_ref().is_some_and(|c| c.id == target_id) && self.player.has_song() {
+            // Same song is already loaded in Desktop's decoder: seek & unpause instantaneously without restarting!
+            if !queue.is_empty() {
+                self.queue = queue;
+                self.index = idx.min(self.queue.len().saturating_sub(1));
+            }
+            if target_secs > 0.5 {
+                self.player.seek(target_secs);
+            }
+            self.player.set_paused(false);
+        } else if !queue.is_empty() {
             let safe_idx = idx.min(queue.len().saturating_sub(1));
-            self.play_list(queue, safe_idx);
-            if pos_ms > 1000 {
-                self.seek(pos_ms as f64 / 1000.0);
+            if target_secs > 0.5 {
+                self.play.seek_on_load = Some((queue[safe_idx].id.clone(), target_secs));
+                self.play.seek_on_load_at_ms = Some(Self::unix_now_ms());
             }
+            self.play_list_local(queue, safe_idx);
         } else if let Some(s) = song_opt {
-            self.play_list(vec![s], 0);
-            if pos_ms > 1000 {
-                self.seek(pos_ms as f64 / 1000.0);
+            if target_secs > 0.5 {
+                self.play.seek_on_load = Some((s.id.clone(), target_secs));
+                self.play.seek_on_load_at_ms = Some(Self::unix_now_ms());
             }
+            self.play_list_local(vec![s], 0);
         }
     }
 
@@ -787,20 +888,22 @@ impl Shell {
         if uid.is_empty() {
             return;
         }
-        if self.playing() {
-            self.toggle_play();
-        }
         let pos_ms = (self.position() * 1000.0) as i64;
+        // Pause Desktop immediately so both devices never fight over playback state
+        if self.player.has_song() && !self.player.paused() {
+            self.player.set_paused(true);
+        }
         let now_ms = self.connect_now_ms();
         let next_seq = now_ms;
-        self.connect_last_cmd_seq = next_seq;
+        let cmd_id = self.connect_new_cmd_id(now_ms);
         self.connect_transfer_lock_until_ms = now_ms + 4500;
-        self.connect_optimistic_until_ms = now_ms + 2500;
-        self.connect_last_applied_at = now_ms;
+        self.connect_optimistic_until_ms = now_ms + 2200;
+        self.connect_last_applied_at = 0;
         let queue_slice: Vec<_> = self.queue.iter().take(30).cloned().collect();
         let safe_idx = self.index.min(queue_slice.len().saturating_sub(1));
         let cmd = serde_json::json!({
             "kind": "cmd",
+            "cmd_id": cmd_id,
             "target_device_id": target.device_id,
             "command_seq": next_seq,
             "action": "transfer",
@@ -826,6 +929,23 @@ impl Shell {
             "pending_command": cmd,
         });
         self.backend.connect_publish(payload);
+
+        let transferred = cadenza_core::supabase::LiveSession {
+            active_device_id: target.device_id.clone(),
+            active_device_name: target.device_name.clone(),
+            active_platform: target.platform.clone(),
+            song_json: self.current.clone(),
+            queue_json: queue_slice,
+            queue_index: safe_idx as i64,
+            position_ms: pos_ms,
+            is_playing: true,
+            volume: 1.0,
+            updated_at: now_ms,
+            command_seq: next_seq,
+            pending_command: None,
+        };
+        self.connect_absorb_remote_clock(&transferred, true, true);
+        self.connect_session = Some(transferred);
     }
 
     pub(crate) fn connect_publish_if_due(&mut self, now: f32) {
@@ -920,22 +1040,46 @@ impl Shell {
             }
             "transfer" => {
                 let pos_ms = cmd.get("position_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                let target_secs = (pos_ms.max(0) as f64) / 1000.0;
                 let idx = cmd.get("queue_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let queue: Vec<SongItem> = cmd
                     .get("queue_json")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                if !queue.is_empty() {
-                    let safe_idx = idx.min(queue.len().saturating_sub(1));
-                    self.play_list(queue, safe_idx);
-                    if pos_ms > 1000 {
-                        self.seek(pos_ms as f64 / 1000.0);
+                let target_song = if !queue.is_empty() {
+                    Some(queue[idx.min(queue.len().saturating_sub(1))].clone())
+                } else {
+                    cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok())
+                };
+                self.connect_session = None;
+                self.connect_transfer_lock_until_ms = 0;
+                if let Some(ref ts) = target_song {
+                    if self.current.as_ref().is_some_and(|c| c.id == ts.id) && self.player.has_song() {
+                        // Same song already loaded in Desktop's decoder: seek & resume seamlessly without restarting!
+                        if !queue.is_empty() {
+                            self.queue = queue;
+                            self.index = idx.min(self.queue.len().saturating_sub(1));
+                        }
+                        if target_secs > 0.5 {
+                            self.player.seek(target_secs);
+                        }
+                        self.player.set_paused(false);
+                    } else if !queue.is_empty() {
+                        let safe_idx = idx.min(queue.len().saturating_sub(1));
+                        if target_secs > 0.5 {
+                            self.play.seek_on_load = Some((queue[safe_idx].id.clone(), target_secs));
+                            self.play.seek_on_load_at_ms = Some(Self::unix_now_ms());
+                        }
+                        self.play_list_local(queue, safe_idx);
+                    } else {
+                        if target_secs > 0.5 {
+                            self.play.seek_on_load = Some((ts.id.clone(), target_secs));
+                            self.play.seek_on_load_at_ms = Some(Self::unix_now_ms());
+                        }
+                        self.play_list_local(vec![ts.clone()], 0);
                     }
-                } else if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
-                    self.play_list(vec![s], 0);
-                    if pos_ms > 1000 {
-                        self.seek(pos_ms as f64 / 1000.0);
-                    }
+                    // Immediately push live state so Mobile sees Desktop playing and pauses smoothly
+                    self.connect_pub_at = -10.0;
                 }
             }
             _ => {}
@@ -1549,8 +1693,17 @@ impl Shell {
                             self.player.set_paused(true);
                         }
                         // Never let an older in-flight REST poll overwrite a newer Realtime WS update or optimistic command
-                        if now_ms >= self.connect_optimistic_until_ms && s.updated_at >= self.connect_last_applied_at {
+                        let ws_fresh = (Self::unix_now_ms() - self.connect_last_ws_local_ms) < 6500;
+                        let dev_switched = self
+                            .connect_session
+                            .as_ref()
+                            .is_none_or(|prev| prev.active_device_id != s.active_device_id);
+                        if now_ms >= self.connect_optimistic_until_ms && (dev_switched || s.updated_at >= self.connect_last_applied_at) {
                             self.connect_last_applied_at = s.updated_at;
+                            let song_id = s.song_json.as_ref().map(|x| x.id.as_str()).unwrap_or("");
+                            if !ws_fresh || dev_switched || song_id != self.connect_anchor_song || s.is_playing != self.connect_anchor_playing {
+                                self.connect_absorb_remote_clock(s, dev_switched, false);
+                            }
                             if let Some(ref remote_song) = s.song_json {
                                 let song_changed = self.current.as_ref().map(|c| c.id.as_str()) != Some(remote_song.id.as_str());
                                 self.current = Some(remote_song.clone());
@@ -1570,10 +1723,12 @@ impl Shell {
                         }
                         return;
                     }
-                    if is_me && s.command_seq > self.connect_last_cmd_seq && (now_ms - s.command_seq).abs() < 15_000 {
-                        self.connect_last_cmd_seq = s.command_seq;
+                    if is_me && (now_ms - s.command_seq).abs() < 25_000 {
                         if let Some(cmd) = s.pending_command.clone() {
-                            self.handle_connect_command(cmd);
+                            if self.connect_claim_cmd(&cmd, s.command_seq) {
+                                self.handle_connect_command(cmd);
+                                self.connect_pub_at = -10.0;
+                            }
                         }
                     }
                 }
@@ -1588,8 +1743,7 @@ impl Shell {
                 if kind == "cmd" {
                     let target = payload.get("target_device_id").and_then(|v| v.as_str()).unwrap_or("");
                     let seq = payload.get("command_seq").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if target == my_id && seq > self.connect_last_cmd_seq {
-                        self.connect_last_cmd_seq = seq;
+                    if target == my_id && self.connect_claim_cmd(&payload, seq) {
                         self.handle_connect_command(payload);
                         // Immediately push updated state back so the remote UI snaps in sync
                         self.connect_pub_at = -10.0;
@@ -1597,10 +1751,10 @@ impl Shell {
                 } else if kind == "state" {
                     if let Ok(s) = serde_json::from_value::<cadenza_core::supabase::LiveSession>(payload) {
                         if !s.active_device_id.is_empty() && s.active_device_id != my_id {
-                            if s.updated_at < self.connect_last_applied_at {
-                                return;
-                            }
+                            // Realtime WebSocket state is always live — never drop it due to cross-device clock skew!
                             self.connect_last_applied_at = s.updated_at;
+                            self.connect_last_ws_local_ms = Self::unix_now_ms();
+                            self.connect_absorb_remote_clock(&s, false, true);
                             if s.is_playing && self.player.has_song() && !self.player.paused() {
                                 self.player.set_paused(true);
                             }

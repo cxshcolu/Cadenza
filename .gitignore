@@ -37,23 +37,6 @@ releases/
 *.sqlite
 *.sqlite3
 
-# AI & assistant local config files
-.claude/
-CLAUDE.md
-CLAUDE.local.md
-AGENTS.md
-GEMINI.md
-.gemini/
-.codex/
-.cursor/
-.cursorrules
-.windsurf/
-.windsurfrules
-.aider*
-.continue/
-.copilot/
-.github/copilot-instructions.md
-
 # OS & editor files
 .DS_Store
 Thumbs.db

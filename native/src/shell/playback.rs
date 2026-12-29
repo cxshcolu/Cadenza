@@ -62,8 +62,9 @@ pub(crate) struct PlayQueue {
     pub failures: u8,
     // track id already retried once on failure so we retry first, then skip with a toast if it still fails
     pub retried_song: Option<String>,
-    // the song restored from last time and the second to start it from once its stream lands
+    // the song restored from last time (or handed off via Cadenza Connect) and the second to start it from once its stream lands
     pub seek_on_load: Option<(String, f64)>,
+    pub seek_on_load_at_ms: Option<i64>,
     // what was last written down for "Save last state": song, index, queue length and paused, and when
     pub saved: Option<(String, usize, usize, bool)>,
     pub saved_at: f32,
@@ -574,9 +575,21 @@ impl Shell {
                     let is_flac = song.meta.codec.to_uppercase().contains("FLAC");
                     self.stream_meta = Some(song.meta);
                     self.player.load(song.buffer, duration, loudness);
-                    // a song restored from last time carries on from the second it was left at
-                    if let Some((_, at)) = self.play.seek_on_load.take_if(|(id, _)| *id == song_id) {
+                    // a song restored from last time (or handed off via Cadenza Connect) carries on from the exact second it was left at
+                    if let Some((_, mut at)) = self.play.seek_on_load.take_if(|(id, _)| *id == song_id) {
+                        if let Some(started_ms) = self.play.seek_on_load_at_ms.take() {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(started_ms);
+                            let load_secs = ((now_ms - started_ms).clamp(0, 8_000)) as f64 / 1000.0;
+                            at += load_secs;
+                        }
+                        if duration > 1.0 {
+                            at = at.clamp(0.0, (duration - 0.5).max(0.0));
+                        }
                         self.player.seek(at);
+                        self.player.set_paused(false);
                     }
                     // the stall clock starts over now the song is here, so the wait for its link isn't counted twice
                     self.play.stall = None;
