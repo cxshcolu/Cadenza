@@ -11,9 +11,11 @@ fn main() {
         }
         res.set_icon("assets/app-icons/icon.ico");
         res.set("ProductName", "Cadenza");
-        res.set("FileDescription", "Cadenza");
+        res.set("FileDescription", "Cadenza Music Player");
+        res.set("CompanyName", "cxshcolu");
+        res.set("LegalCopyright", "Copyright (c) cxshcolu");
         res.set("InternalName", "Cadenza");
-        res.set("OriginalFilename", "Cadenza.exe");
+        res.set("OriginalFilename", "cadenza.exe");
         res.compile().expect("failed to compile Windows icon & version resources");
     }
     #[cfg(not(windows))]

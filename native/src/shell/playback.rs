@@ -152,6 +152,10 @@ impl Shell {
 
     // the song menu's play next puts the song right after the one playing, in the shuffled order and the original one alike
     pub(crate) fn play_next(&mut self, song: SongItem) {
+        if self.connect_is_remote() {
+            self.connect_send_command("play_next", None, None, Some(vec![song]));
+            return;
+        }
         // the steered phone's queue is the one on screen, so the song goes there
         if self.steer.is_some() {
             return self.backend.link_remote_play(vec![song], 0, 0.0, "next", None);
@@ -164,6 +168,10 @@ impl Shell {
     }
 
     pub(crate) fn add_to_queue(&mut self, song: SongItem) {
+        if self.connect_is_remote() {
+            self.connect_send_command("add_to_queue", None, None, Some(vec![song]));
+            return;
+        }
         if self.steer.is_some() {
             return self.backend.link_remote_play(vec![song], 0, 0.0, "queue", None);
         }
@@ -245,6 +253,11 @@ impl Shell {
         if on == self.shuffle {
             return;
         }
+        if self.connect_is_remote() {
+            self.shuffle = on;
+            self.connect_send_command("toggle_shuffle", None, None, None);
+            return;
+        }
         // the steered phone shuffles its own queue, and the button shows its answer
         if self.steer.is_some() {
             self.shuffle = on;
@@ -264,6 +277,10 @@ impl Shell {
     // the one song over and over or not, here or on the steered phone
     pub(crate) fn toggle_repeat(&mut self) {
         self.repeat = !self.repeat;
+        if self.connect_is_remote() {
+            self.connect_send_command("cycle_repeat", None, None, None);
+            return;
+        }
         if self.steer.is_some() {
             return self.backend.link_remote_set("repeat", serde_json::json!(if self.repeat { 1 } else { 0 }));
         }

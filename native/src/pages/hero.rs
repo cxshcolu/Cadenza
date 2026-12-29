@@ -3,7 +3,7 @@
 use super::shelves::Frame;
 use super::Covers;
 use crate::gfx::{Color, Fill, Rect};
-use crate::theme::{bold, font, BG, SURFACE, TEXT, TEXT_SECONDARY};
+use crate::theme::{bold, font, BG, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, icon, id, id_at, paint, row, text, El, Painter, Ui};
 use crate::widgets::{bounce, hover};
 use cadenza_core::youtube::models::{FeedSection, HomePage, SongItem, YTItem};

@@ -809,14 +809,20 @@ tokio::spawn(async move {
                                             || cadenza_core::youtube::quality::has_regional_non_latin_script(&s.artist_names())
                                     });
 
-                                    let (raw_home, apple_charts) = tokio::join!(
-                                        innertube.home(None),
-                                        cadenza_core::youtube::quality::fetch_apple_music_top_songs(&innertube.http),
-                                    );
+                                    let cache_dir = std::env::temp_dir().join("cadenza_cache");
+                                    let cached_mainstream = cadenza_core::youtube::quality::load_cached_mainstream_songs(&cache_dir);
+                                    let (raw_home, apple_charts) = if cached_mainstream.is_some() {
+                                        (innertube.home(None).await, Vec::new())
+                                    } else {
+                                        tokio::join!(
+                                            innertube.home(None),
+                                            cadenza_core::youtube::quality::fetch_apple_music_top_songs(&innertube.http),
+                                        )
+                                    };
 
-                                    // Resolve up to 10 real-time mainstream Apple Music Top Songs to official YTM studio tracks
-                                    let mut mainstream_songs: Vec<YTItem> = Vec::new();
-                                    if !apple_charts.is_empty() {
+                                    // Use 6-hour disk cache if fresh, otherwise resolve up to 10 Apple Music Top Songs
+                                    let mut mainstream_songs: Vec<YTItem> = cached_mainstream.unwrap_or_default();
+                                    if mainstream_songs.is_empty() && !apple_charts.is_empty() {
                                         let mut set = tokio::task::JoinSet::new();
                                         for (rank, entry) in apple_charts.into_iter().take(10).enumerate() {
                                             let yt = innertube.clone();
@@ -848,6 +854,7 @@ tokio::spawn(async move {
                                         }
                                         ranked.sort_by_key(|(rank, _)| *rank);
                                         mainstream_songs = ranked.into_iter().map(|(_, it)| it).collect();
+                                        cadenza_core::youtube::quality::save_cached_mainstream_songs(&cache_dir, &mainstream_songs);
                                     }
 
                                     let out = match raw_home {

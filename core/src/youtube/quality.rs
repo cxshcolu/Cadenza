@@ -414,6 +414,41 @@ pub async fn fetch_apple_music_top_songs(http: &reqwest::Client) -> Vec<ChartEnt
     out
 }
 
+/// Loads disk-cached resolved mainstream chart tracks if fresher than 6 hours (instant Home startup).
+pub fn load_cached_mainstream_songs(cache_dir: &std::path::Path) -> Option<Vec<YTItem>> {
+    let path = cache_dir.join("mainstream_charts_v1.json");
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    if modified.elapsed().ok()? > Duration::from_secs(6 * 3600) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let songs: Vec<SongItem> = serde_json::from_str(&raw).ok()?;
+    if songs.len() < 4 {
+        return None;
+    }
+    Some(songs.into_iter().map(YTItem::Song).collect())
+}
+
+/// Saves resolved mainstream chart tracks to disk for instant Home startup over the next 6 hours.
+pub fn save_cached_mainstream_songs(cache_dir: &std::path::Path, items: &[YTItem]) {
+    let songs: Vec<&SongItem> = items
+        .iter()
+        .filter_map(|it| match it {
+            YTItem::Song(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if songs.len() < 4 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let path = cache_dir.join("mainstream_charts_v1.json");
+    if let Ok(json) = serde_json::to_string(&songs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

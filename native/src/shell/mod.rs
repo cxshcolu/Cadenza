@@ -1078,8 +1078,40 @@ impl Shell {
             }
             "play_song" => {
                 if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
-                    self.play_list(vec![s], 0);
+                    self.play_list_local(vec![s], 0);
                 }
+            }
+            "play_next" => {
+                if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
+                    let at = (self.index + 1).min(self.queue.len());
+                    self.queue.insert(at, s.clone());
+                    if let Some(original) = self.unshuffled.as_mut() {
+                        original.push(s);
+                    }
+                }
+            }
+            "add_to_queue" => {
+                if let Some(s) = cmd.get("song_json").and_then(|v| serde_json::from_value::<SongItem>(v.clone()).ok()) {
+                    self.queue.push(s.clone());
+                    if let Some(original) = self.unshuffled.as_mut() {
+                        original.push(s);
+                    }
+                }
+            }
+            "toggle_shuffle" => {
+                let next = !self.shuffle;
+                self.shuffle = next;
+                if next {
+                    self.unshuffled = Some(self.queue.clone());
+                    self.shuffle_rest();
+                } else if let Some(original) = self.unshuffled.take() {
+                    let playing = self.current.as_ref().map(|s| s.id.clone());
+                    self.index = original.iter().position(|s| Some(&s.id) == playing.as_ref()).unwrap_or(0);
+                    self.queue = original;
+                }
+            }
+            "cycle_repeat" => {
+                self.repeat = !self.repeat;
             }
             "transfer" => {
                 let pos_ms = cmd.get("position_ms").and_then(|v| v.as_i64()).unwrap_or(0);
