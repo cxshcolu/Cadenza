@@ -548,6 +548,7 @@ impl InnerTube {
     }
 
     fn grouped_by_kind_ranked(items: Vec<Candidate>, query: &str) -> Vec<FeedSection> {
+        let allow_long = crate::youtube::quality::query_allows_long_or_mix(query);
         let mut songs: Vec<Candidate> = Vec::new();
         let mut artists: Vec<Candidate> = Vec::new();
         let mut albums: Vec<Candidate> = Vec::new();
@@ -556,7 +557,17 @@ impl InnerTube {
 
         for c in items {
             match &c.item {
-                YTItem::Song(s) if !s.is_video() => songs.push(c),
+                YTItem::Song(s) if !s.is_video() => {
+                    if !allow_long {
+                        if s.duration.is_some_and(|d| d > crate::youtube::quality::MAX_STUDIO_DURATION_SECS || d < 30) {
+                            continue;
+                        }
+                        if crate::youtube::quality::is_compilation_or_bootleg_title(&s.title) {
+                            continue;
+                        }
+                    }
+                    songs.push(c);
+                }
                 YTItem::Song(_) => videos.push(c),
                 YTItem::Artist(_) => artists.push(c),
                 YTItem::Album(_) => albums.push(c),
@@ -566,6 +577,15 @@ impl InnerTube {
 
         // rank studio songs by relevance and play count so official tracks sit ahead of covers and remixes
         search::rank_songs(&mut songs, query);
+        // deduplicate same (core title | lead artist) keeping the highest-ranked official studio song
+        let mut seen_song_keys = std::collections::HashSet::new();
+        songs.retain(|c| {
+            if let YTItem::Song(ref s) = c.item {
+                seen_song_keys.insert(crate::youtube::quality::canonical_dedupe_key(&s.title, &s.artist_names()))
+            } else {
+                true
+            }
+        });
         // keep artists with real audiences ahead of tiny homonym channels
         artists.sort_by(|a, b| {
             let a_real = a.popularity >= 1_000 || a.order <= 4;
@@ -662,7 +682,22 @@ impl InnerTube {
         let (mut cands, continuation) = self.search_filtered_candidates(query, p).await?;
         cands = search::dedup_candidates(cands);
         if filter == "songs" {
+            let allow_long = crate::youtube::quality::query_allows_long_or_mix(query);
+            if !allow_long {
+                cands.retain(|c| match &c.item {
+                    YTItem::Song(s) => {
+                        !s.duration.is_some_and(|d| d > crate::youtube::quality::MAX_STUDIO_DURATION_SECS || d < 30)
+                            && !crate::youtube::quality::is_compilation_or_bootleg_title(&s.title)
+                    }
+                    _ => true,
+                });
+            }
             search::rank_songs(&mut cands, query);
+            let mut seen_keys = std::collections::HashSet::new();
+            cands.retain(|c| match &c.item {
+                YTItem::Song(s) => seen_keys.insert(crate::youtube::quality::canonical_dedupe_key(&s.title, &s.artist_names())),
+                _ => true,
+            });
         }
         Ok(SearchResult {
             items: cands.into_iter().map(|c| c.item).collect(),

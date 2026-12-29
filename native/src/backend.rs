@@ -799,7 +799,107 @@ tokio::spawn(async move {
                         );
                         tokio::spawn(async move {
                             let reply = match request {
-                                Request::Home => Some(Reply::Home(innertube.home(None).await)),
+                                Request::Home => {
+                                    let settings = library.get_settings().await;
+                                    let hide_explicit = crate::shell::settings_prefs::pref_bool(&settings, &["playback", "hideExplicit"], false);
+                                    let snap = library.snapshot().await;
+                                    let allow_holiday = snap.recent_songs.iter().chain(snap.liked_songs.iter()).any(|s| cadenza_core::youtube::quality::is_seasonal_text(&s.title));
+                                    let allow_regional = snap.recent_songs.iter().chain(snap.liked_songs.iter()).any(|s| {
+                                        cadenza_core::youtube::quality::has_regional_non_latin_script(&s.title)
+                                            || cadenza_core::youtube::quality::has_regional_non_latin_script(&s.artist_names())
+                                    });
+
+                                    let (raw_home, apple_charts) = tokio::join!(
+                                        innertube.home(None),
+                                        cadenza_core::youtube::quality::fetch_apple_music_top_songs(&innertube.http),
+                                    );
+
+                                    // Resolve up to 10 real-time mainstream Apple Music Top Songs to official YTM studio tracks
+                                    let mut mainstream_songs: Vec<YTItem> = Vec::new();
+                                    if !apple_charts.is_empty() {
+                                        let mut set = tokio::task::JoinSet::new();
+                                        for (rank, entry) in apple_charts.into_iter().take(10).enumerate() {
+                                            let yt = innertube.clone();
+                                            set.spawn(async move {
+                                                let q = format!("{} {}", entry.artist, entry.title);
+                                                let res = yt.search(&q, "songs").await.ok()?;
+                                                let picked = res.items.into_iter().find_map(|it| match it {
+                                                    YTItem::Song(s)
+                                                        if cadenza_core::youtube::quality::is_legit_studio_song(
+                                                            &s,
+                                                            false,
+                                                            true,
+                                                            allow_holiday,
+                                                            hide_explicit,
+                                                        ) =>
+                                                    {
+                                                        Some(YTItem::Song(s))
+                                                    }
+                                                    _ => None,
+                                                })?;
+                                                Some((rank, picked))
+                                            });
+                                        }
+                                        let mut ranked: Vec<(usize, YTItem)> = Vec::new();
+                                        while let Some(res) = set.join_next().await {
+                                            if let Ok(Some(hit)) = res {
+                                                ranked.push(hit);
+                                            }
+                                        }
+                                        ranked.sort_by_key(|(rank, _)| *rank);
+                                        mainstream_songs = ranked.into_iter().map(|(_, it)| it).collect();
+                                    }
+
+                                    let out = match raw_home {
+                                        Ok(mut page) => {
+                                            let mut cleaned_sections = Vec::new();
+                                            if mainstream_songs.len() >= 4 {
+                                                cleaned_sections.push(cadenza_core::youtube::models::FeedSection {
+                                                    title: "Trending Mainstream Now".to_string(),
+                                                    label: Some("CHARTS".to_string()),
+                                                    thumbnail: None,
+                                                    more_browse_id: None,
+                                                    more_params: None,
+                                                    items: mainstream_songs,
+                                                });
+                                            }
+                                            for mut sec in page.sections {
+                                                if !allow_holiday && cadenza_core::youtube::quality::is_seasonal_text(&sec.title) {
+                                                    continue;
+                                                }
+                                                if !allow_regional && cadenza_core::youtube::quality::has_regional_non_latin_script(&sec.title) {
+                                                    continue;
+                                                }
+                                                sec.items = cadenza_core::youtube::quality::filter_home_items(
+                                                    sec.items,
+                                                    allow_regional,
+                                                    allow_holiday,
+                                                    hide_explicit,
+                                                    2,
+                                                );
+                                                if !sec.items.is_empty() {
+                                                    cleaned_sections.push(sec);
+                                                }
+                                            }
+                                            page.sections = cleaned_sections;
+                                            Ok(page)
+                                        }
+                                        Err(e) if !mainstream_songs.is_empty() => Ok(cadenza_core::youtube::models::HomePage {
+                                            sections: vec![cadenza_core::youtube::models::FeedSection {
+                                                title: "Trending Mainstream Now".to_string(),
+                                                label: Some("CHARTS".to_string()),
+                                                thumbnail: None,
+                                                more_browse_id: None,
+                                                more_params: None,
+                                                items: mainstream_songs,
+                                            }],
+                                            chips: Vec::new(),
+                                            continuation: None,
+                                        }),
+                                        Err(e) => Err(e),
+                                    };
+                                    Some(Reply::Home(out))
+                                }
                                 Request::Recommend { hide_explicit } => {
                                     let settings = library.get_settings().await;
                                     let cfg = crate::shell::settings_prefs::td_sa_dr_config(&settings);

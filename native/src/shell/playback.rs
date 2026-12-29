@@ -653,17 +653,52 @@ impl Shell {
         if self.queue.len() != 1 || self.queue[0].id != song_id || next.items.len() < 2 {
             return;
         }
-        self.play.radio = Some(Radio { seed: song_id.clone(), continuation: next.continuation.clone() });
-        let at = next.items.iter().position(|s| s.id == song_id).or(next.current_index).unwrap_or(0);
-        self.index = at.min(next.items.len() - 1);
-        self.queue = next.items;
+        let hide_explicit = pref_bool(&self.settings, &["playback", "hideExplicit"], false);
+        let current_song = self.queue[0].clone();
+        let mut seen_keys = HashSet::new();
+        seen_keys.insert(cadenza_core::youtube::quality::canonical_dedupe_key(
+            &current_song.title,
+            &current_song.artist_names(),
+        ));
+        let mut filtered = vec![current_song.clone()];
+        let mut last_artist = current_song
+            .artists
+            .first()
+            .map(|a| a.name.to_lowercase())
+            .unwrap_or_default();
+
+        for s in next.items {
+            if s.id == song_id {
+                continue;
+            }
+            if !cadenza_core::youtube::quality::is_legit_studio_song(&s, false, true, true, hide_explicit) {
+                continue;
+            }
+            let key = cadenza_core::youtube::quality::canonical_dedupe_key(&s.title, &s.artist_names());
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let lead = s.artists.first().map(|a| a.name.to_lowercase()).unwrap_or_default();
+            if !lead.is_empty() && lead == last_artist && filtered.len() > 1 {
+                continue;
+            }
+            last_artist = lead;
+            filtered.push(s);
+        }
+
+        if filtered.len() < 2 {
+            return;
+        }
+        self.play.radio = Some(Radio { seed: song_id, continuation: next.continuation.clone() });
+        self.index = 0;
+        self.queue = filtered;
         if self.shuffle {
             self.unshuffled = Some(self.queue.clone());
             self.shuffle_rest();
         }
     }
 
-    // more songs for autoplay, only ones not already in the queue go on the end
+    // more songs for autoplay, only clean studio tracks not already in the queue go on the end
     pub(crate) fn accept_more(&mut self, seed: String, result: Result<NextResult, String>) {
         self.play.more_pending = false;
         let resume = std::mem::take(&mut self.play.resume_on_more);
@@ -677,8 +712,39 @@ impl Shell {
                 return;
             }
         };
-        let known: HashSet<&str> = self.queue.iter().map(|s| s.id.as_str()).collect();
-        let fresh: Vec<SongItem> = next.items.into_iter().filter(|s| !known.contains(s.id.as_str())).collect();
+        let hide_explicit = pref_bool(&self.settings, &["playback", "hideExplicit"], false);
+        let known: HashSet<String> = self.queue.iter().map(|s| s.id.clone()).collect();
+        let mut seen_keys: HashSet<String> = self
+            .queue
+            .iter()
+            .map(|s| cadenza_core::youtube::quality::canonical_dedupe_key(&s.title, &s.artist_names()))
+            .collect();
+        let mut last_artist = self
+            .queue
+            .last()
+            .and_then(|s| s.artists.first())
+            .map(|a| a.name.to_lowercase())
+            .unwrap_or_default();
+
+        let mut fresh: Vec<SongItem> = Vec::new();
+        for s in next.items {
+            if known.contains(&s.id) {
+                continue;
+            }
+            if !cadenza_core::youtube::quality::is_legit_studio_song(&s, false, true, true, hide_explicit) {
+                continue;
+            }
+            let key = cadenza_core::youtube::quality::canonical_dedupe_key(&s.title, &s.artist_names());
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let lead = s.artists.first().map(|a| a.name.to_lowercase()).unwrap_or_default();
+            if !lead.is_empty() && lead == last_artist {
+                continue;
+            }
+            last_artist = lead;
+            fresh.push(s);
+        }
         // a radio page that ran dry makes the next ask start a new radio from the queue's last song
         self.play.radio = next.continuation.map(|c| Radio { seed, continuation: Some(c) });
         if fresh.is_empty() {

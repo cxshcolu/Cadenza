@@ -1,6 +1,7 @@
 // gives the windows program its icon and name, the mac takes them from the app bundle and linux from the .desktop file
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/app-icons/icon.ico");
     #[cfg(windows)]
     {
