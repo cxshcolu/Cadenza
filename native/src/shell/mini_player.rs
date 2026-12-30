@@ -1,8 +1,8 @@
-// Compact always-on-top floating Mini Player with cover art, live synced lyric line, frameless transport, and progress bar
+// Compact always-on-top floating Mini Player & Floating Desktop Lyrics bar
 
 use super::settings_prefs::animations_enabled;
 use super::{cover_fade, lyrics, player, Shell, WindowRequest};
-use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::gfx::{Align, Color, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, SURFACE, TEXT, TEXT_SECONDARY};
 use crate::transport::{play_glyph, skip_glyph};
 use crate::ui::{col, div, icon, id, row, text, El, Id, Ui};
@@ -15,6 +15,10 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     if ui.clicked(id("mini-expand")) || ui.clicked(id("mini-art")) {
         shell.mini_player = false;
         shell.window_request = Some(WindowRequest::MiniPlayer(false));
+        return;
+    }
+    if ui.clicked(id("mini-lyrics-mode")) {
+        shell.mini_lyrics_mode = !shell.mini_lyrics_mode;
         return;
     }
     if ui.clicked(id("mini-play")) {
@@ -43,8 +47,102 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     // Soft ambient cover wash + Studio Slate veil
     player::wash(shell, ui, scene, w, h, time, &url, anim);
-    scene.fill(full, 0.0, Color::hex(0x0b0e16).with_alpha(0.74));
+    scene.fill(full, 0.0, Color::hex(0x0b0e16).with_alpha(if shell.mini_lyrics_mode { 0.84 } else { 0.74 }));
     scene.stroke(full, 0.0, 1.0, Color::WHITE.with_alpha(0.10));
+
+    let duration = shell.duration();
+    let frac = if duration > 0.0 { (shell.position() / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let seek_id = id("mini-seek");
+    let seek_lit = hover(ui, seek_id);
+    let bar_h = 3.0 + 1.5 * seek_lit;
+    let seek = div()
+        .id(seek_id)
+        .absolute(None, Some(0.0), Some(0.0), Some(0.0))
+        .h(10.0)
+        .child(
+            div()
+                .absolute(None, Some(0.0), Some(0.0), Some(0.0))
+                .h(bar_h)
+                .bg(Color::WHITE.with_alpha(0.12))
+                .child(div().h_full().w_pct(frac).bg(acc)),
+        );
+
+    let lyr_id = id("mini-lyrics-mode");
+    let lyr_lit = hover(ui, lyr_id);
+    let lyr_press = bounce(ui, lyr_id, 1.08, 0.90);
+    let lyr_btn = row()
+        .id(lyr_id)
+        .size(30.0, 30.0)
+        .radius(9.0)
+        .center()
+        .no_shrink()
+        .bg(if shell.mini_lyrics_mode { acc.with_alpha(0.18 + 0.10 * lyr_lit) } else { Color::WHITE.with_alpha(0.10 * lyr_lit) })
+        .scale(lyr_press)
+        .child(icon("lyrics", 13.5, if shell.mini_lyrics_mode { acc } else { Color::WHITE.with_alpha(0.72 + 0.28 * lyr_lit) }));
+
+    let exp_id = id("mini-expand");
+    let exp_lit = hover(ui, exp_id);
+    let exp_press = bounce(ui, exp_id, 1.08, 0.90);
+    let exp_btn = row()
+        .id(exp_id)
+        .size(30.0, 30.0)
+        .radius(9.0)
+        .center()
+        .no_shrink()
+        .bg(Color::WHITE.with_alpha(0.10 * exp_lit))
+        .scale(exp_press)
+        .child(icon("expand", 13.5, Color::WHITE.with_alpha(0.72 + 0.28 * exp_lit)));
+
+    // Floating Desktop Lyrics Mode: large centered live lyric + dimmed upcoming line + sleek corner controls
+    if shell.mini_lyrics_mode {
+        let now = shell.lyrics_clock();
+        let active_line = lyrics::sung_text(&shell.lyrics, now)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| song.as_ref().map(|s| format!("{} — {}", s.title, s.artist_names())).unwrap_or_else(|| "Nothing playing".into()));
+        let next_line = lyrics::next_sung_text(&shell.lyrics, now)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let hovering_window = ui.input.pointer.is_some();
+        let ctrl_alpha = ui.flag(id("mini-lyr-hover"), hovering_window || !shell.playing(), if anim { 0.22 } else { 0.0 });
+
+        let play_id = id("mini-play");
+        let play_lit = hover(ui, play_id);
+        let play_btn = row()
+            .id(play_id)
+            .size(28.0, 28.0)
+            .radius(9.0)
+            .center()
+            .no_shrink()
+            .bg(Color::WHITE.with_alpha(0.10 * play_lit))
+            .child(play_glyph(ui, play_id, shell.playing(), (12.0, 13.0), Color::WHITE.with_alpha(0.85)));
+
+        let mut lyric_stack = col()
+            .w_full()
+            .h_full()
+            .justify_center()
+            .align_center()
+            .pad(12.0, 22.0, 16.0, 22.0)
+            .gap(4.0)
+            .child(text(active_line, bold(16.5, TEXT).lines(2).align(Align::Center)).w_full());
+        if let Some(next) = next_line {
+            lyric_stack = lyric_stack.child(text(next, font(12.0, Color::WHITE.with_alpha(0.50)).lines(1).align(Align::Center)).w_full());
+        }
+
+        let top_right = row()
+            .absolute(Some(8.0), Some(8.0), None, None)
+            .gap(2.0)
+            .align_center()
+            .opacity(ctrl_alpha)
+            .child(play_btn)
+            .child(lyr_btn)
+            .child(exp_btn);
+
+        let root = div().w_full().h_full().child(lyric_stack).child(top_right).child(seek);
+        ui.render(scene, text_system, root, full);
+        return;
+    }
 
     let art_sq = 66.0;
     let cover = cover_fade::cover(ui, id("mini-cover"), &url, anim, |u| shell.images.get(&shell.backend, u, art_sq, art_sq, scene.scale()));
@@ -100,19 +198,6 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .scale(play_press)
         .child(play_glyph(ui, play_id, shell.playing(), (14.5, 16.0), Color::WHITE));
 
-    let exp_id = id("mini-expand");
-    let exp_lit = hover(ui, exp_id);
-    let exp_press = bounce(ui, exp_id, 1.08, 0.90);
-    let exp_btn = row()
-        .id(exp_id)
-        .size(30.0, 30.0)
-        .radius(9.0)
-        .center()
-        .no_shrink()
-        .bg(Color::WHITE.with_alpha(0.10 * exp_lit))
-        .scale(exp_press)
-        .child(icon("expand", 13.5, Color::WHITE.with_alpha(0.72 + 0.28 * exp_lit)));
-
     let controls = row()
         .gap(2.0)
         .align_center()
@@ -120,7 +205,8 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(mini_skip(ui, id("mini-prev"), true))
         .child(play_btn)
         .child(mini_skip(ui, id("mini-next"), false))
-        .child(div().w(4.0))
+        .child(div().w(2.0))
+        .child(lyr_btn)
         .child(exp_btn);
 
     let body = row()
@@ -128,27 +214,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .h_full()
         .align_center()
         .pad(14.0, 14.0, 18.0, 16.0)
-        .gap(13.0)
+        .gap(12.0)
         .child(art)
         .child(info)
         .child(controls);
-
-    let duration = shell.duration();
-    let frac = if duration > 0.0 { (shell.position() / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let seek_id = id("mini-seek");
-    let seek_lit = hover(ui, seek_id);
-    let bar_h = 3.0 + 1.5 * seek_lit;
-    let seek = div()
-        .id(seek_id)
-        .absolute(None, Some(0.0), Some(0.0), Some(0.0))
-        .h(10.0)
-        .child(
-            div()
-                .absolute(None, Some(0.0), Some(0.0), Some(0.0))
-                .h(bar_h)
-                .bg(Color::WHITE.with_alpha(0.12))
-                .child(div().h_full().w_pct(frac).bg(acc)),
-        );
 
     let root = div().w_full().h_full().child(body).child(seek);
     ui.render(scene, text_system, root, full);

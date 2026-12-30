@@ -52,13 +52,22 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let (s, side) = (scene.scale(), card.side);
     scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(SHADE));
 
-    // the card rises with the transport the same way the edge to edge look's title settles
+    // the card rises with the transport and breathes subtly on play/pause (Apple Music physical cover zoom)
     let lift = card.lift_room * controls_vis;
-    let rect = Rect::new(card.x, card.y - lift, side, side);
+    let play_zoom = ui.flag(id("fp-cover-play-zoom"), shell.playing(), if anim { 0.34 } else { 0.0 });
+    let scale = 0.92 + 0.08 * play_zoom;
+    let drawn_side = side * scale;
+    let pad = (side - drawn_side) * 0.5;
+    let rect = Rect::new(card.x + pad, card.y - lift + pad, drawn_side, drawn_side);
     let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
     let live = shell.canvas_image;
     let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
-    scene.soft(rect.translate(0.0, 18.0), RADIUS, 44.0, Color::BLACK.with_alpha(0.42));
+    scene.soft(
+        rect.translate(0.0, 12.0 + 6.0 * play_zoom),
+        RADIUS,
+        26.0 + 18.0 * play_zoom,
+        Color::BLACK.with_alpha(0.28 + 0.14 * play_zoom),
+    );
     if still.gap() > 0.001 && live_fade < 0.999 {
         scene.fill(rect, RADIUS, SURFACE);
     }
@@ -70,7 +79,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     }
     scene.stroke(rect, RADIUS, 0.75, Color::WHITE.with_alpha(0.08));
 
-    let top = rect.bottom() + INFO_GAP;
+    let top = (card.y - lift + side) + INFO_GAP;
     let info = info(shell, ui, side, controls_vis, time);
     ui.render(scene, text_system, info, Rect::new(card.x, top, side, (h - top).max(0.0)));
 }
@@ -99,7 +108,7 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, time: 
         if can_video {
             pills = pills.child(video_mode_pill(shell, ui, time));
         }
-        if let Some(badge) = super::player::codec_badge(shell) {
+        if let Some(badge) = super::player::codec_badge(shell, ui) {
             pills = pills.child(badge);
         }
         if shell.current.is_some() {

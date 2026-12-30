@@ -291,25 +291,40 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         wash(shell, ui, scene, w, h, time, &url, anim);
         scene.fill(full, 0.0, Color::BLACK.with_alpha(WARP_SHADE));
 
-        if square {
-            player_square::draw(shell, ui, scene, text_system, &stage, &card);
-        } else {
-            dissolve_column(shell, ui, scene, text_system, &stage);
+        let zen = ui.flag(id("fp-zen-anim"), shell.zen_lyrics, if anim { 0.36 } else { 0.0 });
+        if zen < 0.999 {
+            scene.push_opacity(1.0 - zen);
+            if square {
+                player_square::draw(shell, ui, scene, text_system, &stage, &card);
+            } else {
+                dissolve_column(shell, ui, scene, text_system, &stage);
+            }
+            scene.pop_opacity();
+        }
+        if zen > 0.001 {
+            scene.fill(full, 0.0, Color::BLACK.with_alpha(0.32 * zen));
         }
 
-        // the right side, big airy lyrics with romanisation, or the queue when it's toggled
-        let lyric_x = w * LYRICS_FROM;
-        let column = Rect::new(lyric_x, 0.0, (w - lyric_x - 20.0).max(200.0), h);
+        // the right side, big airy lyrics with romanisation, or centered full-width canvas in Zen Mode
+        let lyric_x = (w * LYRICS_FROM) * (1.0 - zen) + (w * 0.16) * zen;
+        let lyric_w = ((w - w * LYRICS_FROM - 20.0).max(200.0)) * (1.0 - zen) + (w * 0.68).max(320.0) * zen;
+        let column = Rect::new(lyric_x, 0.0, lyric_w, h);
         if swap < 0.999 {
             let scale_pref = (shell.settings.lyrics_size as f32).clamp(0.8, 1.35);
+            let style_pref = super::settings_prefs::pref_str(&shell.settings, &["lyrics", "style"], "classic");
+            let (style_scale, gap_mult) = match style_pref {
+                "editorial" => (1.14_f32, 0.92_f32),
+                "tight" => (0.90_f32, 0.62_f32),
+                _ => (1.0_f32, 0.78_f32),
+            };
             // bigger editorial default size and generous line spacing toward the bottom, with wide right pad so 1.06x active scale + blur never clips
-            let size = ((w * 0.032).clamp(32.0, 56.0) * scale_pref).clamp(24.0, 68.0);
+            let size = ((w * 0.032).clamp(32.0, 56.0) * scale_pref * style_scale).clamp(24.0, 72.0);
             let pad_right = (size * 1.45).max(58.0);
             let pad_left = (size * 0.95).max(38.0);
             let look = lyrics::LyricsLook {
                 view: id("fp-lyrics"),
                 size,
-                gap: size * 0.78,
+                gap: size * gap_mult,
                 pad: (h * 0.20, pad_right, h * 0.54, pad_left),
                 follow_at: if square { 0.42 } else { 0.34 },
                 blur_step: size * 0.095,
@@ -401,14 +416,15 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         draw_audio_visualizer(shell, ui, scene, viz_rect, time);
     }
 
-    // horizontal Cadenza utility dock at the bottom right (volume, visualizer, lyrics source, more, queue)
+    // horizontal Cadenza utility dock at the bottom right (volume, visualizer, zen mode, mini player, speed & vibe, sound lab, lyrics source, more, queue)
     if !yt_active {
         let speaker = shell
             .steered()
             .is_none_or(|r| r.volume.is_some())
             .then(|| volume::horizontal_control(shell, ui, anim));
-        let dock = corner_buttons(shell, ui, speaker).opacity(corner_alpha);
-        ui.render(scene, text_system, dock, Rect::new(w - 500.0, h - 108.0, 472.0, 84.0));
+        let dock_alpha = if shell.zen_lyrics { corner_vis } else { corner_alpha };
+        let dock = corner_buttons(shell, ui, speaker).opacity(dock_alpha);
+        ui.render(scene, text_system, dock, Rect::new(w - 580.0, h - 108.0, 552.0, 84.0));
     }
 }
 
@@ -776,7 +792,7 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
                                     .gap(8.0)
                                     .min_w(0.0)
                                     .child(text(from, font(13.0, Color::WHITE.with_alpha(0.68)).lines(1)).min_w(0.0))
-                                    .child_opt(codec_badge(shell)),
+                                    .child_opt(codec_badge(shell, ui)),
                             ),
                     )
                     .child_if(shell.current.is_some(), || like_heart_button(ui, id("fp-like"), liked, 36.0, 10.0)),
@@ -1077,7 +1093,7 @@ fn draw_mirror(scene: &mut Scene, soft: ImageId, cw: f32, sq: f32, w: f32, h: f3
     scene.image_uv_ramped(soft, Rect::new(x0, sq, cw, h - sq), [1.0, 1.0, 0.0, 0.22], alpha, [fade, None]);
 }
 
-pub(super) fn codec_badge<'a>(shell: &Shell) -> Option<El<'a>> {
+pub(super) fn codec_badge<'a>(shell: &Shell, ui: &mut Ui) -> Option<El<'a>> {
     let stats = shell.player.stats();
     let decoded = stats.as_ref().map(|s| &s.decoded);
     let raw = decoded
@@ -1094,13 +1110,17 @@ pub(super) fn codec_badge<'a>(shell: &Shell) -> Option<El<'a>> {
     }
     let lossless = label.contains("FLAC") || matches!(label.as_str(), "ALAC" | "WAV" | "PCM" | "AIFF");
     let accent = crate::theme::accent();
+    let me = id("fp-codec-badge");
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.04, 0.94);
     let (bg, border, fg) = if lossless {
-        (accent.with_alpha(0.22), accent.with_alpha(0.55), accent)
+        (accent.with_alpha(0.22 + 0.12 * lit), accent.with_alpha(0.55 + 0.25 * lit), accent)
     } else {
-        (Color::WHITE.with_alpha(0.10), Color::WHITE.with_alpha(0.26), Color::WHITE.with_alpha(0.84))
+        (Color::WHITE.with_alpha(0.10 + 0.10 * lit), Color::WHITE.with_alpha(0.26 + 0.20 * lit), Color::WHITE.with_alpha(0.84 + 0.16 * lit))
     };
     Some(
         row()
+            .id(me)
             .px(7.0)
             .py(2.5)
             .radius(6.0)
@@ -1108,6 +1128,7 @@ pub(super) fn codec_badge<'a>(shell: &Shell) -> Option<El<'a>> {
             .align_center()
             .bg(bg)
             .stroke(1.0, border)
+            .scale(press)
             .child(text(label, bold(9.5, fg).tracking(0.06))),
     )
 }
@@ -1166,7 +1187,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                                 .gap(8.0)
                                 .min_w(0.0)
                                 .child(text(from, font(13.5, Color::WHITE.with_alpha(0.68)).lines(1)).min_w(0.0))
-                                .child_opt(codec_badge(shell)),
+                                .child_opt(codec_badge(shell, ui)),
                         ),
                 )
                 .child_if(song.is_some(), || like_heart_button(ui, id("fp-like"), liked, 38.0, 10.0)),
@@ -1183,70 +1204,90 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
         .child(transport)
 }
 
-// the seek line: smooth traveling snake wave while playing, flattening when paused, with a draggable playhead dot
+// the waveform seekbar: 56 acoustic bars with smooth living pulse while playing, flattening subtly when paused, and a crisp playhead pin on hover/drag
 pub(super) fn seek_line<'a>(ui: &mut Ui, progress: f32, playing: bool, time: f32) -> El<'a> {
     let seek = id("fp-seek");
     let lit = if ui.dragging(seek) { 1.0 } else { hover(ui, seek) };
-    let wave = ui.flag(sub(seek, 50), playing, 0.35);
-    let thick = 3.5 + 1.5 * lit;
+    let wave = ui.flag(sub(seek, 50), playing, 0.32);
     let frac = progress.clamp(0.0, 1.0);
-    let thumb_size = (6.5 + 6.5 * lit).max(if wave > 0.05 { 7.0 } else { 0.0 });
+    let pointer_x = ui.input.pointer.map(|(x, _)| x);
+    let hover_active = lit > 0.05;
 
-    let wavy_track = paint(move |p: &mut Painter<'_>, r: Rect| {
-        let mid_y = r.y + r.h * 0.5;
-        let played_w = (r.w * frac).clamp(0.0, r.w);
-        // unplayed straight rail
-        let rem_x = r.x + played_w;
-        let rem_w = (r.w - played_w).max(0.0);
-        if rem_w > 0.5 {
-            p.scene.fill(
-                Rect::new(rem_x, mid_y - thick * 0.5, rem_w, thick),
-                thick * 0.5,
-                Color::WHITE.with_alpha(0.26),
-            );
+    let waveform = paint(move |p: &mut Painter<'_>, r: Rect| {
+        const BARS: usize = 56;
+        if r.w <= 4.0 {
+            return;
         }
-        // played portion: smooth sine-wave snake when playing, straight bar when paused
-        if played_w > 0.5 {
-            if wave < 0.01 {
-                p.scene.fill(
-                    Rect::new(r.x, mid_y - thick * 0.5, played_w, thick),
-                    thick * 0.5,
-                    Color::WHITE,
-                );
+        let mid_y = r.y + r.h * 0.5;
+        let slot_w = r.w / BARS as f32;
+        let bar_w = (slot_w * 0.54).clamp(2.0, 4.0);
+        let max_h = r.h * (0.76 + 0.16 * lit);
+        let min_h = 3.5_f32;
+        let played_x = r.x + r.w * frac;
+
+        for i in 0..BARS {
+            let t = i as f32 / (BARS - 1) as f32;
+            let cx = r.x + slot_w * (i as f32 + 0.5);
+            let is_played = cx <= played_x;
+            let dist_head = (cx - played_x).abs();
+
+            // Musical multi-harmonic waveform contour
+            let contour = 0.44 + 0.56 * (t * PI).sin().clamp(0.15, 1.0);
+            let phrase = 0.68 + 0.32 * (t * PI * 5.0 + 0.7).sin().abs();
+            let detail = 0.48 + 0.52 * ((i as f32 * 1.73 + 0.4).sin() * (i as f32 * 0.61 + 1.1).cos()).abs();
+            let mut amp = (contour * phrase * detail).clamp(0.20, 1.0);
+
+            // Living pulse near the active playhead when playing, calm settle when paused
+            if wave > 0.01 {
+                let pulse = 1.0 + 0.10 * wave * (time * 3.1 + i as f32 * 0.42).sin();
+                let head_boost = if dist_head < slot_w * 2.4 {
+                    1.0 + 0.18 * wave * (1.0 - dist_head / (slot_w * 2.4))
+                } else {
+                    1.0
+                };
+                amp = (amp * pulse * head_boost).clamp(0.20, 1.0);
             } else {
-                let amp = 2.6 * wave;
-                let freq = 0.095;
-                let phase = time * 2.8;
-                let step = 2.0_f32;
-                let mut x = 0.0_f32;
-                while x <= played_w {
-                    // gently taper at both ends so the wave meets the start and playhead smoothly
-                    let edge_l = (x / 18.0).clamp(0.0, 1.0);
-                    let edge_r = ((played_w - x) / 16.0).clamp(0.0, 1.0);
-                    let y = mid_y + (x * freq - phase).sin() * amp * edge_l.min(edge_r);
-                    p.scene.fill(
-                        Rect::new(r.x + x - thick * 0.5, y - thick * 0.5, thick, thick),
-                        thick * 0.5,
-                        Color::WHITE,
-                    );
-                    x += step;
+                amp = (amp * 0.85).clamp(0.20, 1.0);
+            }
+
+            // Subtle magnification under hovered pointer
+            let mut hovered_bar = false;
+            if let Some(px) = pointer_x.filter(|_| hover_active) {
+                let dp = (cx - px).abs();
+                if dp < slot_w * 2.2 {
+                    let boost = 1.0 + 0.22 * lit * (1.0 - dp / (slot_w * 2.2));
+                    amp = (amp * boost).clamp(0.22, 1.0);
+                    hovered_bar = px > played_x && cx <= px;
                 }
             }
+
+            let h = min_h + (max_h - min_h) * amp;
+            let bar_rect = Rect::new(cx - bar_w * 0.5, mid_y - h * 0.5, bar_w, h);
+            let col = if is_played {
+                Color::WHITE.with_alpha(0.95)
+            } else if hovered_bar {
+                Color::WHITE.with_alpha(0.46)
+            } else {
+                Color::WHITE.with_alpha(0.24)
+            };
+            p.scene.fill(bar_rect, bar_w * 0.5, col);
         }
-        // playhead dot
-        if thumb_size > 0.5 {
-            let tx = r.x + played_w;
+
+        // Crisp vertical playhead pin on hover/drag
+        if lit > 0.05 {
+            let pin_h = r.h * 0.96;
+            let pin_w = 2.6 + 0.8 * lit;
             p.scene.fill(
-                Rect::new(tx - thumb_size * 0.5, mid_y - thumb_size * 0.5, thumb_size, thumb_size),
-                thumb_size * 0.5,
-                Color::WHITE,
+                Rect::new(played_x - pin_w * 0.5, mid_y - pin_h * 0.5, pin_w, pin_h),
+                pin_w * 0.5,
+                Color::WHITE.with_alpha(0.85 + 0.15 * lit),
             );
         }
     })
     .w_full()
     .h_full();
 
-    div().id(seek).h(18.0).w_full().child(wavy_track)
+    div().id(seek).h(26.0).w_full().child(waveform)
 }
 
 // how far in the song is and how long it runs, at either end of the seek line
@@ -1399,6 +1440,8 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>) -> El
             .child(div().w(1.0).h(18.0).margin(0.0, 4.0, 0.0, 4.0).bg(Color::WHITE.with_alpha(0.12)));
     }
     dock_row = dock_row
+        .child(tool_btn(ui, id("fp-zen-lyrics"), "expand", shell.zen_lyrics, false))
+        .child(tool_btn(ui, id("fp-mini-player"), "winRestore", shell.mini_player, false))
         .child(tool_btn(ui, viz, "chart", viz_on, false))
         .child(tool_btn(ui, speed, "sparkles", shell.speed_menu.is_some(), speed_active))
         .child(tool_btn(ui, lab, "settings", lab_open, lab_active))

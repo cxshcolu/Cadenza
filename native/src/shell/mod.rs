@@ -122,6 +122,8 @@ pub struct Shell {
     pub maximized: bool,
     pub fullscreen: bool,
     pub mini_player: bool,
+    pub mini_lyrics_mode: bool,
+    pub zen_lyrics: bool,
     // the window is covered or minimised, so nothing on screen needs moving pictures
     hidden: bool,
     // background restriction is active so decorative animations and decoders rest until the window is back
@@ -393,6 +395,8 @@ impl Shell {
             maximized: false,
             fullscreen: false,
             mini_player: false,
+            mini_lyrics_mode: false,
+            zen_lyrics: false,
             hidden: false,
             restricted: false,
             bg_media_pending: false,
@@ -2899,6 +2903,32 @@ impl Shell {
         }
         if ui.clicked(id("fp-audio-lab")) {
             self.open_settings(Some("audiolab"), None);
+        }
+        if ui.clicked(id("fp-codec-badge")) {
+            let stats = self.player.stats();
+            let decoded = stats.as_ref().map(|s| &s.decoded);
+            let codec = decoded
+                .and_then(|d| d.codec.clone())
+                .or_else(|| self.stream_meta.as_ref().map(|m| m.codec.clone()))
+                .unwrap_or_else(|| "Audio".into())
+                .to_uppercase();
+            let sr = decoded.and_then(|d| d.sample_rate).map(|r| format!("{:.1} kHz", r as f64 / 1000.0));
+            let bd = decoded.and_then(|d| d.bit_depth).map(|b| format!("{b}-bit"));
+            let mut parts = vec![codec];
+            if let Some(b) = bd { parts.push(b); }
+            if let Some(r) = sr { parts.push(r); }
+            self.toast(format!("Signal chain: {}", parts.join(" · ")));
+            self.open_settings(Some("audiolab"), None);
+        }
+        if ui.clicked(id("fp-mini-player")) {
+            self.mini_player = !self.mini_player;
+            self.window_request = Some(WindowRequest::MiniPlayer(self.mini_player));
+        }
+        if ui.clicked(id("fp-zen-lyrics")) {
+            self.zen_lyrics = !self.zen_lyrics;
+            if self.zen_lyrics {
+                self.queue_open = false;
+            }
         }
         if ui.clicked(id("fp-video-toggle")) {
             self.video_popover = VideoPopover::None;

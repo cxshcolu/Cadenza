@@ -81,6 +81,21 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         shell.backend.update_settings(shell.settings.clone());
         return;
     }
+    for (bid, style_key) in [("lm-style-classic", "classic"), ("lm-style-editorial", "editorial"), ("lm-style-tight", "tight")] {
+        if ui.clicked(id(bid)) {
+            super::settings_prefs::set_pref(&mut shell.settings, &["lyrics", "style"], serde_json::json!(style_key));
+            shell.backend.update_settings(shell.settings.clone());
+            return;
+        }
+    }
+    if ui.clicked(id("lm-zen")) {
+        shell.zen_lyrics = !shell.zen_lyrics;
+        if shell.zen_lyrics {
+            shell.queue_open = false;
+        }
+        shell.lyrics_menu = None;
+        return;
+    }
     let order = shell.settings.ordered_enabled_providers();
     if let Some(p) = order.iter().enumerate().find(|(i, _)| ui.clicked(id_at("lm-src", *i))).map(|(_, p)| *p) {
         shell.lyrics_menu = None;
@@ -119,8 +134,8 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let song_offset = shell.song_lyrics_offset_ms();
     let total_offset = shell.lyrics_offset_ms();
 
-    let list_h = (order.len() as f32 * 36.0).min((h * 0.40).max(140.0));
-    let ph = 14.0 * 2.0 + 44.0 + 10.0 + 62.0 + 10.0 + 22.0 + 38.0 + list_h + 10.0 + 38.0;
+    let list_h = (order.len() as f32 * 36.0).min((h * 0.36).max(130.0));
+    let ph = 14.0 * 2.0 + 44.0 + 10.0 + 62.0 + 10.0 + 62.0 + 10.0 + 22.0 + 38.0 + list_h + 10.0 + 38.0;
     let (rect, rise) = place(ui, shell.lyrics_menu_shown, None, w, h, WIDTH, ph);
 
     let acc = crate::theme::accent();
@@ -283,10 +298,28 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
                 .child(text("Order", bold(11.5, TEXT))),
         );
 
+    let lyric_style = super::settings_prefs::pref_str(&shell.settings, &["lyrics", "style"], "classic");
+    let style_card = col()
+        .h(62.0)
+        .px(4.0)
+        .gap(7.0)
+        .child(text("LYRIC STYLE & FOCUS", bold(10.0, TEXT_TERTIARY).tracking(0.08)))
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .child(step_btn(ui, id("lm-style-classic"), "Classic", lyric_style == "classic"))
+                .child(step_btn(ui, id("lm-style-editorial"), "Editorial", lyric_style == "editorial"))
+                .child(step_btn(ui, id("lm-style-tight"), "Compact", lyric_style == "tight"))
+                .child(step_btn(ui, id("lm-zen"), "Zen", shell.zen_lyrics)),
+        );
+
     let panel = panel(id("lm-panel"), open, rise, WIDTH, ph, 14.0)
         .child(header)
         .child(div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.07)))
         .child(offset_card)
+        .child(div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.07)))
+        .child(style_card)
         .child(div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.07)))
         .child(text("SOURCES", bold(10.0, TEXT_TERTIARY).tracking(0.08)).px(4.0))
         .child(auto)
