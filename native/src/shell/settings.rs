@@ -2751,7 +2751,7 @@ fn translation_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> 
 }
 
 fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let square = square_player(&shell.settings);
+    let cur_style = super::settings_prefs::player_style(&shell.settings).to_string();
     let url = shell.current.as_ref().map(|s| s.thumbnail.clone()).unwrap_or_default();
     let cover = shell.images.get(&shell.backend, &url, 96.0, 96.0, 2.0);
     let acc = crate::theme::accent();
@@ -2759,19 +2759,21 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
     let styles = [
         ("edge", "Edge to edge", false),
         ("square", "Studio Square", true),
+        ("vinyl", "Spinning Vinyl", true),
+        ("minimal", "Minimal", true),
     ];
-    let mut cards = row().w_full().gap(12.0);
+    let mut cards = row().w_full().gap(10.0).wrap();
     for (i, (key, label, is_square)) in styles.into_iter().enumerate() {
         let me = id_at("np-style", i);
-        if ui.clicked(me) && square != is_square {
+        if ui.clicked(me) && cur_style != key {
             set_pref(&mut shell.settings, &["nowPlaying", "playerStyle"], json!(key));
             *dirty = true;
         }
-        let picked = square == is_square;
+        let picked = cur_style == key;
         let h = hover(ui, me);
         let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.28);
         let is_phone = shell.phone;
-        let pic_h = if is_phone { 132.0 } else { 102.0 };
+        let pic_h = if is_phone { 112.0 } else { 88.0 };
         let picture = paint(move |p: &mut Painter<'_>, r: Rect| {
             if is_phone {
                 mobile_style_picture(p, r, is_square, cover, acc);
@@ -2784,9 +2786,9 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
         let mut card = col()
             .id(me)
             .grow(1.0)
-            .min_w(0.0)
-            .p(12.0)
-            .gap(10.0)
+            .min_w(148.0)
+            .p(11.0)
+            .gap(8.0)
             .radius(16.0)
             .bg(if lg {
                 Color::WHITE.with_alpha(0.06 + 0.05 * h.max(lit * 0.7))
@@ -2799,14 +2801,14 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
                 row()
                     .justify_between()
                     .align_center()
-                    .child(text(label, bold(13.5, TEXT)))
+                    .child(text(label, bold(13.0, TEXT)))
                     .child_if(picked, || {
                         row()
-                            .size(22.0, 22.0)
-                            .radius(7.0)
+                            .size(20.0, 20.0)
+                            .radius(6.5)
                             .center()
                             .bg(acc)
-                            .child(icon("check", 12.0, crate::theme::BG))
+                            .child(icon("check", 11.5, crate::theme::BG))
                     }),
             );
         if lg {
@@ -3242,11 +3244,147 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
                 .child(text(name, bold(12.0, if selected { TEXT } else { TEXT_SECONDARY }))),
         );
     }
+    let oled = super::settings_prefs::oled_mode_enabled(&shell.settings);
+    let cover_tint = super::settings_prefs::cover_color_theming_enabled(&shell.settings);
+    let cur_style_lbl = match super::settings_prefs::player_style(&shell.settings) {
+        "vinyl" => "Spinning Vinyl",
+        "minimal" => "Minimal",
+        "square" => "Studio Square",
+        _ => "Edge to edge",
+    };
+
+    // One-tap Theme Presets
+    let presets: &[(&str, &str, u32)] = &[
+        ("slate", "Studio Slate", 0xf5a623),
+        ("oled", "Pure OLED", 0x38bdf8),
+        ("vinyl", "Warm Vinyl", 0xf5a623),
+        ("glass", "Midnight Glass", 0xa78bfa),
+        ("minimal", "Minimal Mono", 0xf8fafc),
+    ];
+    let mut preset_row = row().gap(8.0).wrap().align_center();
+    for (idx, &(key, label, dot_hex)) in presets.iter().enumerate() {
+        let me = id_at("ap-preset", idx);
+        if ui.clicked(me) {
+            super::settings_prefs::apply_theme_preset(&mut shell.settings, key);
+            shell.apply_settings();
+            *dirty = true;
+        }
+        let h = hover(ui, me);
+        let dot = Color::hex(dot_hex);
+        preset_row = preset_row.child(
+            row()
+                .id(me)
+                .h(34.0)
+                .px(12.0)
+                .gap(7.0)
+                .radius(10.0)
+                .align_center()
+                .bg(Color::WHITE.with_alpha(0.05 + 0.06 * h))
+                .stroke(1.0, Color::WHITE.with_alpha(0.09 + 0.08 * h))
+                .child(div().size(9.0, 9.0).radius(4.5).bg(dot))
+                .child(text(label, bold(12.0, TEXT))),
+        );
+    }
+
+    // Live Preview Card reflecting OLED, Accent, Cover Rounding, and Player Style in real time
+    let preview_bg = if oled { Color::BLACK } else { Color::hex(0x0d0f14) };
+    let preview_acc = Color::hex(cur_accent);
+    let preview_title = shell.current.as_ref().map(|s| s.title.clone()).unwrap_or_else(|| "Midnight City".into());
+    let preview_artist = shell.current.as_ref().map(|s| s.artist_names()).unwrap_or_else(|| "Cadenza Live Preview".into());
+    let live_preview = col()
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .align_center()
+                .child(text("LIVE PREVIEW", bold(10.0, TEXT_SECONDARY).tracking(0.08)))
+                .child(text(format!("{} · {}", if oled { "Pure OLED" } else { "Studio Slate" }, cur_style_lbl), font(11.0, preview_acc))),
+        )
+        .child(
+            row()
+                .w_full()
+                .p(12.0)
+                .gap(12.0)
+                .radius(14.0)
+                .align_center()
+                .bg(preview_bg)
+                .stroke(1.0, preview_acc.with_alpha(0.32))
+                .child(
+                    row()
+                        .size(44.0, 44.0)
+                        .radius(if cur_style_lbl == "Spinning Vinyl" { 22.0 } else { (cover_r * 0.65).clamp(4.0, 14.0) })
+                        .center()
+                        .bg(preview_acc.with_alpha(0.20))
+                        .stroke(1.0, preview_acc.with_alpha(0.55))
+                        .child(icon("music", 18.0, preview_acc)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(text(preview_title, bold(13.0, TEXT).lines(1)))
+                        .child(text(preview_artist, font(11.5, TEXT_SECONDARY).lines(1)))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(3.5)
+                                .radius(2.0)
+                                .bg(Color::WHITE.with_alpha(0.14))
+                                .child(div().h_full().w_pct(0.58).radius(2.0).bg(preview_acc)),
+                        ),
+                )
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .radius(16.0)
+                        .center()
+                        .bg(preview_acc)
+                        .child(icon("play", 13.0, crate::theme::BG)),
+                ),
+        )
+        .child(preset_row);
+
+    let (r_oled, oled_ch) = toggle_row(
+        ui,
+        id("ap-oled"),
+        Some("sparkles"),
+        "Pure Black OLED mode",
+        oled,
+    );
+    if oled_ch {
+        let next = !oled;
+        set_pref(&mut shell.settings, &["appearance", "oledMode"], json!(next));
+        crate::theme::OLED_MODE.store(next, std::sync::atomic::Ordering::Relaxed);
+        *dirty = true;
+    }
+    let (r_cov_tint, cov_tint_ch) = toggle_row(
+        ui,
+        id("ap-cover-tint"),
+        Some("album"),
+        "Match cover color",
+        cover_tint,
+    );
+    if cov_tint_ch {
+        set_pref(&mut shell.settings, &["appearance", "coverColorTheming"], json!(!cover_tint));
+        *dirty = true;
+    }
+
     let r_accent = col()
         .w_full()
         .px(16.0)
         .py(14.0)
         .gap(12.0)
+        .child(live_preview)
+        .child(row_divider())
+        .child(r_oled)
+        .child(row_divider())
+        .child(r_cov_tint)
+        .child(row_divider())
         .child(
             row()
                 .w_full()

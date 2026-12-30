@@ -1215,6 +1215,7 @@ impl Shell {
         crate::i18n::set_choice(settings_prefs::language(&self.settings));
         romanize::HANGUL.store(settings_prefs::hangul_readings(&self.settings), std::sync::atomic::Ordering::Relaxed);
         crate::theme::LIQUID_GLASS.store(settings_prefs::liquid_glass_enabled(&self.settings), std::sync::atomic::Ordering::Relaxed);
+        crate::theme::OLED_MODE.store(settings_prefs::oled_mode_enabled(&self.settings), std::sync::atomic::Ordering::Relaxed);
         let lg_int = settings_prefs::pref_f32(&self.settings, &["experimental", "liquidGlassIntensity"], 75.0).round().clamp(20.0, 100.0) as u32;
         crate::theme::LIQUID_INTENSITY.store(lg_int, std::sync::atomic::Ordering::Relaxed);
         crate::theme::LIQUID_RIM_ON.store(settings_prefs::pref_bool(&self.settings, &["experimental", "liquidGlassRim"], true), std::sync::atomic::Ordering::Relaxed);

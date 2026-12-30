@@ -11,7 +11,20 @@ pub static LIQUID_GLASS: AtomicBool = AtomicBool::new(false);
 pub static LIQUID_INTENSITY: AtomicU32 = AtomicU32::new(75);
 pub static LIQUID_RIM_ON: AtomicBool = AtomicBool::new(true);
 pub static LIQUID_CARDS_ON: AtomicBool = AtomicBool::new(true);
+pub static OLED_MODE: AtomicBool = AtomicBool::new(false);
 pub static ACCENT_HEX: AtomicU32 = AtomicU32::new(0xf5a623);
+
+pub fn is_oled() -> bool {
+    OLED_MODE.load(Ordering::Relaxed)
+}
+
+pub fn bg() -> Color {
+    if is_oled() {
+        Color::BLACK
+    } else {
+        BG
+    }
+}
 
 pub fn is_liquid_glass() -> bool {
     LIQUID_GLASS.load(Ordering::Relaxed)

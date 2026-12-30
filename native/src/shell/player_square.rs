@@ -50,34 +50,86 @@ impl Card {
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage, card: &Card) {
     let Stage { w, h, url, song, anim, controls_vis, time, .. } = *stage;
     let (s, side) = (scene.scale(), card.side);
-    scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(SHADE));
+    let style = super::settings_prefs::player_style(&shell.settings);
+    let is_vinyl = style == "vinyl";
+    let is_minimal = style == "minimal";
+    let shade = if is_minimal {
+        if crate::theme::is_oled() { 0.72 } else { 0.42 }
+    } else {
+        SHADE
+    };
+    scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(shade));
 
     // the card rises with the transport and breathes subtly on play/pause (Apple Music physical cover zoom)
     let lift = card.lift_room * controls_vis;
     let play_zoom = ui.flag(id("fp-cover-play-zoom"), shell.playing(), if anim { 0.34 } else { 0.0 });
-    let scale = 0.92 + 0.08 * play_zoom;
+    let base_scale = if is_minimal { 0.56 } else { 1.0 };
+    let scale = base_scale * (0.92 + 0.08 * play_zoom);
     let drawn_side = side * scale;
     let pad = (side - drawn_side) * 0.5;
     let rect = Rect::new(card.x + pad, card.y - lift + pad, drawn_side, drawn_side);
     let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
     let live = shell.canvas_image;
     let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
-    scene.soft(
-        rect.translate(0.0, 12.0 + 6.0 * play_zoom),
-        RADIUS,
-        26.0 + 18.0 * play_zoom,
-        Color::BLACK.with_alpha(0.28 + 0.14 * play_zoom),
-    );
-    if still.gap() > 0.001 && live_fade < 0.999 {
-        scene.fill(rect, RADIUS, SURFACE);
+
+    if is_vinyl {
+        let r_full = drawn_side * 0.5;
+        scene.soft(
+            rect.translate(0.0, 12.0 + 6.0 * play_zoom),
+            r_full,
+            30.0 + 18.0 * play_zoom,
+            Color::BLACK.with_alpha(0.36 + 0.18 * play_zoom),
+        );
+        // Dark matte vinyl disc + subtle concentric grooves
+        scene.fill(rect, r_full, Color::hex(0x0a0b0f));
+        scene.stroke(rect, r_full, 1.5, Color::WHITE.with_alpha(0.14));
+        for frac in [0.88_f32, 0.78, 0.68, 0.58] {
+            let gs = drawn_side * frac;
+            let gp = (drawn_side - gs) * 0.5;
+            scene.stroke(
+                Rect::new(rect.x + gp, rect.y + gp, gs, gs),
+                gs * 0.5,
+                1.0,
+                Color::WHITE.with_alpha(0.055),
+            );
+        }
+        // Center circular album cover label
+        let lbl_s = drawn_side * 0.48;
+        let lbl_p = (drawn_side - lbl_s) * 0.5;
+        let lbl_rect = Rect::new(rect.x + lbl_p, rect.y + lbl_p, lbl_s, lbl_s);
+        if still.gap() > 0.001 && live_fade < 0.999 {
+            scene.fill(lbl_rect, lbl_s * 0.5, SURFACE);
+        }
+        if live_fade < 0.999 {
+            still.draw(scene, lbl_rect, lbl_s * 0.5, 1.0);
+        }
+        if let Some(cv) = live.filter(|_| live_fade > 0.001) {
+            scene.image(cv, lbl_rect, lbl_s * 0.5, live_fade);
+        }
+        // Metallic center spindle hole
+        let hole_s = (drawn_side * 0.08).max(12.0);
+        let hole_p = (drawn_side - hole_s) * 0.5;
+        let hole_rect = Rect::new(rect.x + hole_p, rect.y + hole_p, hole_s, hole_s);
+        scene.fill(hole_rect, hole_s * 0.5, Color::hex(0x0b0d12));
+        scene.stroke(hole_rect, hole_s * 0.5, 1.25, Color::WHITE.with_alpha(0.32));
+    } else {
+        scene.soft(
+            rect.translate(0.0, 12.0 + 6.0 * play_zoom),
+            RADIUS,
+            26.0 + 18.0 * play_zoom,
+            Color::BLACK.with_alpha(0.28 + 0.14 * play_zoom),
+        );
+        if still.gap() > 0.001 && live_fade < 0.999 {
+            scene.fill(rect, RADIUS, SURFACE);
+        }
+        if live_fade < 0.999 {
+            still.draw(scene, rect, RADIUS, 1.0);
+        }
+        if let Some(cv) = live.filter(|_| live_fade > 0.001) {
+            scene.image(cv, rect, RADIUS, live_fade);
+        }
+        scene.stroke(rect, RADIUS, 0.75, Color::WHITE.with_alpha(0.08));
     }
-    if live_fade < 0.999 {
-        still.draw(scene, rect, RADIUS, 1.0);
-    }
-    if let Some(cv) = live.filter(|_| live_fade > 0.001) {
-        scene.image(cv, rect, RADIUS, live_fade);
-    }
-    scene.stroke(rect, RADIUS, 0.75, Color::WHITE.with_alpha(0.08));
 
     let top = (card.y - lift + side) + INFO_GAP;
     let info = info(shell, ui, side, controls_vis, time);

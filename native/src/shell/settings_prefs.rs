@@ -446,9 +446,63 @@ pub(crate) fn caption_prefs(s: &AppSettings) -> CaptionPrefs {
     }
 }
 
-// the full player's cover as a square card with softly fading lyrics, instead of the edge to edge cover melting into the wash
+// the full player's cover style: "edge" | "square" | "vinyl" | "minimal"
+pub(crate) fn player_style(s: &AppSettings) -> &str {
+    match pref_str(s, &["nowPlaying", "playerStyle"], "edge") {
+        "square" => "square",
+        "vinyl" => "vinyl",
+        "minimal" => "minimal",
+        _ => "edge",
+    }
+}
+
+// true for card-based player layouts (square, vinyl, minimal) instead of edge-to-edge dissolve
 pub(crate) fn square_player(s: &AppSettings) -> bool {
-    pref_str(s, &["nowPlaying", "playerStyle"], "edge") == "square"
+    matches!(player_style(s), "square" | "vinyl" | "minimal")
+}
+
+pub(crate) fn oled_mode_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["appearance", "oledMode"], false)
+}
+
+pub(crate) fn cover_color_theming_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["appearance", "coverColorTheming"], false)
+}
+
+pub(crate) fn apply_theme_preset(s: &mut AppSettings, preset: &str) {
+    match preset {
+        "oled" => {
+            set_pref(s, &["appearance", "oledMode"], json!(true));
+            set_pref(s, &["experimental", "liquidGlass"], json!(false));
+            set_pref(s, &["appearance", "accentHex"], json!(0x38bdf8_u32));
+            set_pref(s, &["nowPlaying", "playerStyle"], json!("edge"));
+        }
+        "vinyl" => {
+            set_pref(s, &["appearance", "oledMode"], json!(false));
+            set_pref(s, &["experimental", "liquidGlass"], json!(false));
+            set_pref(s, &["appearance", "accentHex"], json!(0xf5a623_u32));
+            set_pref(s, &["nowPlaying", "playerStyle"], json!("vinyl"));
+        }
+        "glass" => {
+            set_pref(s, &["appearance", "oledMode"], json!(false));
+            set_pref(s, &["experimental", "liquidGlass"], json!(true));
+            set_pref(s, &["experimental", "liquidGlassIntensity"], json!(68.0));
+            set_pref(s, &["appearance", "accentHex"], json!(0xa78bfa_u32));
+            set_pref(s, &["nowPlaying", "playerStyle"], json!("edge"));
+        }
+        "minimal" => {
+            set_pref(s, &["appearance", "oledMode"], json!(true));
+            set_pref(s, &["experimental", "liquidGlass"], json!(false));
+            set_pref(s, &["appearance", "accentHex"], json!(0xf8fafc_u32));
+            set_pref(s, &["nowPlaying", "playerStyle"], json!("minimal"));
+        }
+        _ => {
+            set_pref(s, &["appearance", "oledMode"], json!(false));
+            set_pref(s, &["experimental", "liquidGlass"], json!(false));
+            set_pref(s, &["appearance", "accentHex"], json!(0xf5a623_u32));
+            set_pref(s, &["nowPlaying", "playerStyle"], json!("edge"));
+        }
+    }
 }
 
 // covers move unless they're switched off or data saver is on, the way the phone keeps them still to save data
