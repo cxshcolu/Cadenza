@@ -551,17 +551,30 @@ fn writable_playlists(shell: &Shell, target: &Target) -> Vec<(String, String)> {
 
 fn share(shell: &mut Shell, target: &Target) {
     let link = match target {
-        Target::Song { song, .. } => format!("https://music.youtube.com/watch?v={}", song.id),
+        Target::Song { song, .. } => format!("https://cxshcolu.me/cadenza?track={}", song.id),
         Target::Album(album) => match &album.playlist_id {
             Some(list) => format!("https://music.youtube.com/playlist?list={list}"),
             None => format!("https://music.youtube.com/browse/{}", album.browse_id),
         },
         Target::Playlist(p) => format!("https://music.youtube.com/playlist?list={}", p.id.strip_prefix("VL").unwrap_or(&p.id)),
         Target::Artist { id, .. } => format!("https://music.youtube.com/channel/{id}"),
-        Target::Own { .. } | Target::OutputOnly => return shell.toast("Playlists on this computer don't have a link to share yet.".into()),
+        Target::Own { id, name, .. } => {
+            let ids: Vec<String> = shell
+                .library
+                .snapshot()
+                .and_then(|snap| snap.playlists.iter().find(|p| p.id == *id))
+                .map(|p| p.song_ids.iter().take(50).cloned().collect())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                return shell.toast("Add at least one song to share this playlist.".into());
+            }
+            let safe_name = name.replace(' ', "+").replace('&', "and");
+            format!("https://cxshcolu.me/cadenza?pl={safe_name}&ids={}", ids.join(","))
+        }
+        Target::OutputOnly => return,
     };
     let copied = crate::system::copy_text(link);
-    shell.toast(if copied { "Link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
+    shell.toast(if copied { "Shareable Cadenza link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
 }
 
 // does then with the target's songs, straight away for a song or a collection that's already open, otherwise once they've loaded

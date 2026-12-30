@@ -30,6 +30,67 @@ pub(super) fn render<'a>(shell: &Shell) -> El<'a> {
         format!("Recap for {}", recap.month_label)
     };
 
+    let acc = crate::theme::accent();
+    let top_artist_name = recap
+        .top_artists
+        .first()
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| "Keep listening".into());
+    let top_song_title = recap
+        .top_songs
+        .first()
+        .map(|s| s.song.title.clone())
+        .unwrap_or_else(|| "No top track yet".into());
+    let wrapped_month = if recap.month_label.is_empty() {
+        "MONTHLY WRAPPED".to_string()
+    } else {
+        format!("{} WRAPPED", recap.month_label.to_uppercase())
+    };
+    let wrapped_card = col()
+        .w_full()
+        .p(16.0)
+        .margin(0.0, 0.0, 12.0, 0.0)
+        .gap(10.0)
+        .radius(16.0)
+        .bg(acc.with_alpha(0.11))
+        .stroke(1.0, acc.with_alpha(0.40))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .align_center()
+                .child(text(wrapped_month, bold(10.5, acc).tracking(0.10)))
+                .child(text("CADENZA", bold(10.0, TEXT_TERTIARY).tracking(0.12))),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Top Artist", font(11.0, TEXT_SECONDARY)))
+                        .child(text(top_artist_name, bold(16.0, TEXT).lines(1))),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Top Track", font(11.0, TEXT_SECONDARY)))
+                        .child(text(top_song_title, bold(16.0, TEXT).lines(1))),
+                )
+                .child(
+                    col()
+                        .gap(2.0)
+                        .align_end()
+                        .child(text("Listened", font(11.0, TEXT_SECONDARY)))
+                        .child(text(time_label.clone(), bold(16.0, acc))),
+                ),
+        );
+
     let kpis = row()
         .w_full()
         .gap(10.0)
@@ -104,6 +165,7 @@ pub(super) fn render<'a>(shell: &Shell) -> El<'a> {
         .w_full()
         .child(page_title("Listening Stats"))
         .child(text(subtitle, font(12.5, TEXT_SECONDARY)).margin(-8.0, 0.0, 14.0, 2.0))
+        .child(wrapped_card)
         .child(kpis)
         .child(section_title("TOP ARTISTS"))
         .child(artists_card)
