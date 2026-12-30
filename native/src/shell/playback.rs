@@ -627,13 +627,18 @@ impl Shell {
         }
         if self.play.want_next.as_deref() == Some(song_id.as_str()) {
             self.play.want_next = None;
-            let still_next = self.queue.get(self.index + 1).is_some_and(|s| s.id == song_id);
-            if let (Ok(song), true, false) = (result, still_next, self.repeat) {
+            let next_song = self.queue.get(self.index + 1).filter(|s| s.id == song_id).cloned();
+            if let (Ok(song), Some(next_item), false) = (result, next_song, self.repeat) {
                 let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
                 let duration = song.duration.or(listed(self)).unwrap_or(0.0);
+                let is_flac = song.meta.codec.to_uppercase().contains("FLAC");
                 self.queued_stream_meta = Some(song.meta);
                 self.player.queue_next(song.buffer, duration, loudness);
                 self.play.queued_id = Some(song_id);
+                // Pre-upgrade the queued next track to Hi-Res FLAC in the background so it starts lossless immediately.
+                if self.settings.audio_quality == "lossless" && !is_flac && next_item.source.is_none() {
+                    self.backend.upgrade_lossless(next_item);
+                }
             }
         }
     }
@@ -654,13 +659,21 @@ impl Shell {
     }
 
     pub(crate) fn accept_lossless_upgrade(&mut self, song_id: String, stream: Playable) {
-        if self.current.as_ref().is_none_or(|s| s.id != song_id) {
+        let loudness = if self.settings.normalize_volume { stream.loudness_db } else { None };
+        if self.current.as_ref().is_some_and(|s| s.id == song_id) {
+            let duration = stream.duration.unwrap_or_else(|| self.player.duration());
+            self.stream_meta = Some(stream.meta);
+            self.player.swap_seamless(stream.buffer, duration, loudness);
             return;
         }
-        let loudness = if self.settings.normalize_volume { stream.loudness_db } else { None };
-        let duration = stream.duration.unwrap_or_else(|| self.player.duration());
-        self.stream_meta = Some(stream.meta);
-        self.player.swap_seamless(stream.buffer, duration, loudness);
+        if self.play.queued_id.as_deref() == Some(song_id.as_str()) {
+            let duration = stream
+                .duration
+                .or_else(|| self.queue.iter().find(|s| s.id == song_id).and_then(|s| s.duration).map(|d| d as f64))
+                .unwrap_or(0.0);
+            self.queued_stream_meta = Some(stream.meta);
+            self.player.queue_next(stream.buffer, duration, loudness);
+        }
     }
 
     // the radio only replaces a queue that's still just the one song it was asked for
@@ -850,9 +863,19 @@ impl Shell {
                 self.backend.link_remote_command("pause", None);
             } else {
                 self.player.set_paused(true);
+                if let Some(base_vol) = self.sleep_pre_fade_vol.take() {
+                    self.player.set_volume(base_vol);
+                }
                 self.push_player_mirror(true);
             }
             self.toast("Sleep timer finished. Playback paused.".into());
+        } else if self.steered().is_none() && !self.connect_is_remote() {
+            if let Some(gain) = self.sleep_timer.fade_gain() {
+                let base_vol = *self.sleep_pre_fade_vol.get_or_insert_with(|| self.player.volume());
+                self.player.set_volume((base_vol * gain).clamp(0.0, 1.0));
+            } else if let Some(base_vol) = self.sleep_pre_fade_vol.take() {
+                self.player.set_volume(base_vol);
+            }
         }
         // the steered phone (or Cadenza Connect remote device) plays and scrobbles for itself — never auto-advance or stall-skip locally!
         if self.steer.is_some() || self.connect_is_remote() {

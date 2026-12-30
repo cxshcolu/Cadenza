@@ -183,6 +183,8 @@ pub struct Shell {
     pub song_about: song_details::SongAboutCache,
     // countdown state for the sleep timer inside the shared menu
     pub sleep_timer: sleep_timer::SleepTimer,
+    // user volume remembered before the 15-second sleep timer fade-out begins
+    sleep_pre_fade_vol: Option<f32>,
     play_on: play_on::PlayOnUi,
     // container and provider metadata for the playing audio stream and the prefetched next one
     pub stream_meta: Option<crate::backend::StreamMeta>,
@@ -433,6 +435,7 @@ impl Shell {
             sheet: sheet::SheetState::default(),
             song_about: song_details::SongAboutCache::default(),
             sleep_timer: sleep_timer::SleepTimer::default(),
+            sleep_pre_fade_vol: None,
             play_on: play_on::PlayOnUi::default(),
             stream_meta: None,
             queued_stream_meta: None,
@@ -2056,6 +2059,9 @@ impl Shell {
         if hidden {
             self.player.set_meter_active(false);
             self.pause_decoders();
+            if self.current.is_some() {
+                self.bg_media_pending = true;
+            }
         } else {
             // retry any failed offline views immediately when returning to the app (e.g. after turning Wi-Fi/data back on)
             self.net_retry_at = 0.0;

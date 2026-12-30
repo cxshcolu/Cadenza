@@ -120,6 +120,23 @@ impl SleepTimer {
         false
     }
 
+    // smooth cosine ease-out gain (1.0 -> 0.0) over the final 15 seconds of a countdown
+    pub fn fade_gain(&self) -> Option<f32> {
+        const FADE_SECS: f64 = 15.0;
+        if let Mode::Counting { end_at, total_secs } = self.mode {
+            if total_secs > 18 {
+                let rem = end_at.saturating_duration_since(Instant::now()).as_secs_f64();
+                if rem <= FADE_SECS {
+                    let t = (rem / FADE_SECS).clamp(0.0, 1.0);
+                    // cosine ease-out for a natural, non-abrupt fade into silence
+                    let gain = (0.5 * (1.0 - (std::f64::consts::PI * t).cos())) as f32;
+                    return Some(gain);
+                }
+            }
+        }
+        None
+    }
+
     // returns true once when end of song mode is active as a track finishes
     pub fn take_end_of_song(&mut self) -> bool {
         if matches!(self.mode, Mode::EndOfSong) {
