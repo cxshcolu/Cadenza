@@ -1083,7 +1083,7 @@ fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_
         Category::Devices => devices::render(shell, ui, dirty),
         Category::Integrations => settings_integrations::render(shell, ui, dirty),
         Category::Modules => super::settings_modules::render(shell, ui),
-        Category::Stats => super::stats::render(shell),
+        Category::Stats => super::stats::render(shell, ui),
         Category::Profiles => super::profiles::settings_page(shell, ui),
         Category::Local => render_local(shell, ui, dirty),
         Category::Telemetry => render_telemetry(shell, ui, dirty),
@@ -1889,54 +1889,108 @@ fn render_eight_d<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a
         *dirty = true;
     }
 
-    let phase = if d8.enabled && playing {
-        ui.time() * d8.rotation_speed_hz * std::f32::consts::TAU
+    // 100% sample-accurate sync to the real audio DSP 8D panning phase (sin = -1 Left, +1 Right)
+    let phase = if d8.enabled {
+        crate::audio::fx::eight_d_phase()
     } else {
         0.0
     };
-    let orbit_r = 46.0 * (0.35 + 0.65 * d8.depth.clamp(0.0, 1.0));
-    let dot_x = phase.cos() * orbit_r;
-    let dot_y = phase.sin() * orbit_r;
-    let pan = phase.cos() * d8.depth;
-    let left_col = if d8.enabled && pan < -0.15 { acc } else { TEXT_SECONDARY };
-    let right_col = if d8.enabled && pan > 0.15 { acc } else { TEXT_SECONDARY };
-    let ring_d = orbit_r * 2.0;
+    let orbit_r = 54.0 * (0.42 + 0.58 * d8.depth.clamp(0.0, 1.0));
+    let pan = phase.sin() * d8.depth.clamp(0.0, 1.0);
+    let left_lvl = if d8.enabled { ((1.0 - pan) * 0.5).clamp(0.08, 1.0) } else { 0.15 };
+    let right_lvl = if d8.enabled { ((1.0 + pan) * 0.5).clamp(0.08, 1.0) } else { 0.15 };
+    let left_col = TEXT_SECONDARY.lerp(acc, if d8.enabled && pan < 0.0 { (-pan).clamp(0.0, 1.0) } else { 0.0 });
+    let right_col = TEXT_SECONDARY.lerp(acc, if d8.enabled && pan > 0.0 { pan.clamp(0.0, 1.0) } else { 0.0 });
+    let active_8d = d8.enabled && playing;
+
+    // Modern studio precision stereo-field scope (zero cartoon shapes)
+    let orbit_canvas = paint(move |p: &mut Painter<'_>, r: Rect| {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+
+        // Precision concentric reference rings
+        for (frac, alpha) in [(1.0_f32, 0.18_f32), (0.68, 0.09), (0.36, 0.07)] {
+            let rr = orbit_r * frac;
+            p.scene.stroke(
+                Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
+                rr,
+                if frac > 0.95 { 1.1 } else { 0.8 },
+                Color::WHITE.with_alpha(if d8.enabled { alpha } else { alpha * 0.55 }),
+            );
+        }
+
+        // Subtle studio crosshair axes (L-R horizontal & F-B vertical)
+        p.scene.fill(Rect::new(cx - orbit_r - 6.0, cy - 0.5, (orbit_r + 6.0) * 2.0, 1.0), 0.5, Color::WHITE.with_alpha(0.07));
+        p.scene.fill(Rect::new(cx - 0.5, cy - orbit_r - 6.0, 1.0, (orbit_r + 6.0) * 2.0), 0.5, Color::WHITE.with_alpha(0.07));
+
+        // Minimal geometric center reticle
+        p.scene.fill(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 5.0, Color::hex(0x161a24));
+        p.scene.stroke(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 5.0, 1.2, Color::WHITE.with_alpha(0.35));
+        p.scene.fill(Rect::new(cx - 1.5, cy - 1.5, 3.0, 3.0), 1.5, Color::WHITE.with_alpha(0.85));
+
+        // Orbiting spatial phase vector + continuous arc trail (1:1 match with Mobile 8D Scope)
+        let ox = cx + phase.sin() * orbit_r;
+        let oy = cy - phase.cos() * orbit_r;
+        if active_8d {
+            // Smooth continuous radial vector from center reticle to acoustic node
+            let steps = 28;
+            for s in 3..steps {
+                let t = s as f32 / steps as f32;
+                let vx = cx + (ox - cx) * t;
+                let vy = cy + (oy - cy) * t;
+                p.scene.fill(Rect::new(vx - 0.7, vy - 0.7, 1.4, 1.4), 0.7, acc.with_alpha(0.28));
+            }
+            // Smooth continuous trailing sweep arc along the orbit ring
+            for step in 1..=26 {
+                let ta = phase - (step as f32 / 26.0) * 0.95;
+                let tx = cx + ta.sin() * orbit_r;
+                let ty = cy - ta.cos() * orbit_r;
+                let alpha = (1.0 - step as f32 / 27.0) * 0.45;
+                p.scene.fill(Rect::new(tx - 1.1, ty - 1.1, 2.2, 2.2), 1.1, acc.with_alpha(alpha));
+            }
+        }
+
+        // Sharp, minimal acoustic node
+        if d8.enabled {
+            p.scene.soft(Rect::new(ox - 10.0, oy - 10.0, 20.0, 20.0), 10.0, 10.0, acc.with_alpha(0.45));
+        }
+        p.scene.fill(Rect::new(ox - 5.5, oy - 5.5, 11.0, 11.0), 5.5, if d8.enabled { acc } else { Color::WHITE.with_alpha(0.35) });
+        p.scene.fill(Rect::new(ox - 2.2, oy - 2.2, 4.4, 4.4), 2.2, Color::WHITE);
+    })
+    .size(144.0, 144.0);
+
+    let ear_meter = |label: &'static str, level: f32, col_txt: Color| {
+        let bar_h = 72.0_f32;
+        let fill_h = (bar_h * level).clamp(4.0, bar_h);
+        col()
+            .align_center()
+            .gap(8.0)
+            .child(text(label, bold(11.5, col_txt).tracking(0.06)))
+            .child(
+                div()
+                    .w(5.0)
+                    .h(bar_h)
+                    .radius(2.5)
+                    .bg(Color::WHITE.with_alpha(0.08))
+                    .clip()
+                    .child(
+                        div()
+                            .absolute(None, Some(0.0), Some(0.0), Some(0.0))
+                            .h(fill_h)
+                            .radius(2.5)
+                            .bg(if d8.enabled { acc.lerp(Color::WHITE, 0.25) } else { Color::WHITE.with_alpha(0.25) }),
+                    ),
+            )
+    };
 
     let orbit_stage = row()
         .w_full()
-        .h(148.0)
+        .h(164.0)
         .center()
-        .gap(20.0)
-        .child(text("L", bold(13.0, left_col)))
-        .child(
-            div()
-                .size(116.0, 116.0)
-                .center()
-                .child(
-                    div()
-                        .size(ring_d, ring_d)
-                        .radius(ring_d * 0.5)
-                        .stroke(1.2, Color::WHITE.with_alpha(if d8.enabled { 0.22 } else { 0.10 })),
-                )
-                .child(
-                    div()
-                        .absolute(Some(58.0 - 15.0), None, None, Some(58.0 - 15.0))
-                        .size(30.0, 30.0)
-                        .radius(15.0)
-                        .center()
-                        .bg(Color::WHITE.with_alpha(0.10))
-                        .child(icon("headphones", 15.0, TEXT)),
-                )
-                .child(
-                    div()
-                        .absolute(Some(58.0 + dot_y - 7.0), None, None, Some(58.0 + dot_x - 7.0))
-                        .size(14.0, 14.0)
-                        .radius(7.0)
-                        .bg(if d8.enabled { acc } else { Color::WHITE.with_alpha(0.35) })
-                        .shadow(0.0, 10.0, if d8.enabled { acc.with_alpha(0.65) } else { Color::TRANSPARENT }),
-                ),
-        )
-        .child(text("R", bold(13.0, right_col)));
+        .gap(26.0)
+        .child(ear_meter("L", left_lvl, left_col))
+        .child(orbit_canvas)
+        .child(ear_meter("R", right_lvl, right_col));
 
     col()
         .w_full()
@@ -2329,6 +2383,37 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         *dirty = true;
     }
 
+    let smart_cache = pref_bool(&shell.settings, &["playback", "smartOfflineCache"], false);
+    let (r_scache, f_scache) = toggle_row(ui, id("pb-smart-cache"), Some("download"), "Smart offline auto-cache", smart_cache);
+    if f_scache {
+        set_pref(&mut shell.settings, &["playback", "smartOfflineCache"], json!(!smart_cache));
+        *dirty = true;
+    }
+
+    let cur_vibe = pref_str(&shell.settings, &["playback", "recommendationVibe"], "mainstream").to_string();
+    let mut vibe_row = row().w_full().gap(8.0);
+    for (key, label) in [("mainstream", "Mainstream"), ("balanced", "Balanced"), ("deep_cuts", "Deep Cuts")] {
+        let vid = id(&format!("pb-vibe-{key}"));
+        if ui.clicked(vid) && cur_vibe != key {
+            set_pref(&mut shell.settings, &["playback", "recommendationVibe"], json!(key));
+            *dirty = true;
+        }
+        let active = cur_vibe == key;
+        let acc = crate::theme::accent();
+        vibe_row = vibe_row.child(
+            row()
+                .id(vid)
+                .grow(1.0)
+                .py(9.0)
+                .radius(12.0)
+                .justify_center()
+                .align_center()
+                .bg(if active { acc.with_alpha(0.18) } else { Color::WHITE.with_alpha(0.05) })
+                .stroke(1.0, if active { acc.with_alpha(0.70) } else { Color::WHITE.with_alpha(0.10) })
+                .child(text(label, bold(12.0, if active { acc } else { TEXT }))),
+        );
+    }
+
     let mut pb_group = card_group().child(r_auto).child(row_divider()).child(r_norm);
     if !shell.phone {
         pb_group = pb_group.child(row_divider()).child(r_mute);
@@ -2339,7 +2424,9 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .child(row_divider())
         .child(r_shuf)
         .child(row_divider())
-        .child(r_sc);
+        .child(r_sc)
+        .child(row_divider())
+        .child(r_scache);
 
     let t_mode = pref_str(&shell.settings, &["playback", "transition"], "gapless");
     let t_secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0);
@@ -2376,6 +2463,8 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .w_full()
         .child(page_title("Playback"))
         .child(pb_group)
+        .child(section_title("Recommendation vibe"))
+        .child(vibe_row)
         .child(section_title("Related"))
         .child(related)
         .child(section_title("Skipping & Recovery"))
@@ -2604,11 +2693,37 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         *dirty = true;
     }
 
+    let cur_seek = super::settings_prefs::seekbar_style(&shell.settings).to_string();
+    let mut seek_row = row().w_full().gap(8.0);
+    for (key, label) in [("wavelength", "Wavelength"), ("wavey", "Wavey"), ("simple", "Simple")] {
+        let sid = id(&format!("np-seek-style-{key}"));
+        if ui.clicked(sid) && cur_seek != key {
+            set_pref(&mut shell.settings, &["nowPlaying", "seekbarStyle"], json!(key));
+            *dirty = true;
+        }
+        let active = cur_seek == key;
+        let acc = crate::theme::accent();
+        seek_row = seek_row.child(
+            row()
+                .id(sid)
+                .grow(1.0)
+                .py(10.0)
+                .radius(12.0)
+                .justify_center()
+                .align_center()
+                .bg(if active { acc.with_alpha(0.18) } else { Color::WHITE.with_alpha(0.05) })
+                .stroke(1.0, if active { acc.with_alpha(0.70) } else { Color::WHITE.with_alpha(0.10) })
+                .child(text(label, bold(12.5, if active { acc } else { TEXT }))),
+        );
+    }
+
     col()
         .w_full()
         .child(page_title("Now playing"))
         .child(section_title("Player style"))
         .child(style)
+        .child(section_title("Seekbar style"))
+        .child(seek_row)
         .child(section_title("Lyrics"))
         .child(
             card_group()
@@ -2757,13 +2872,13 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
     let acc = crate::theme::accent();
     let lg = super::settings_prefs::liquid_glass_enabled(&shell.settings);
     let styles = [
-        ("edge", "Edge to edge", false),
-        ("square", "Studio Square", true),
-        ("vinyl", "Spinning Vinyl", true),
-        ("minimal", "Minimal", true),
+        ("edge", "Full"),
+        ("square", "Card"),
+        ("vinyl", "Vinyl"),
+        ("minimal", "Minimal"),
     ];
     let mut cards = row().w_full().gap(10.0).wrap();
-    for (i, (key, label, is_square)) in styles.into_iter().enumerate() {
+    for (i, (key, label)) in styles.into_iter().enumerate() {
         let me = id_at("np-style", i);
         if ui.clicked(me) && cur_style != key {
             set_pref(&mut shell.settings, &["nowPlaying", "playerStyle"], json!(key));
@@ -2776,9 +2891,9 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
         let pic_h = if is_phone { 112.0 } else { 88.0 };
         let picture = paint(move |p: &mut Painter<'_>, r: Rect| {
             if is_phone {
-                mobile_style_picture(p, r, is_square, cover, acc);
+                mobile_style_picture(p, r, key, cover, acc);
             } else {
-                style_picture(p, r, is_square, cover, acc);
+                style_picture(p, r, key, cover, acc);
             }
         })
         .w_full()
@@ -2820,18 +2935,47 @@ fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) ->
 }
 
 // Portrait mobile phone mockup preview for Edge to edge vs Studio Square in Mobile Settings
-fn mobile_style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<ImageId>, acc: Color) {
+fn mobile_style_picture(p: &mut Painter<'_>, r: Rect, style: &str, cover: Option<ImageId>, acc: Color) {
     let pw = (r.h * 0.56).min(r.w * 0.72).max(58.0);
     let phone = Rect::new(r.x + (r.w - pw) * 0.5, r.y + 2.0, pw, r.h - 4.0);
-    let bg_top = Color::hex(0x131722);
-    let bg_bot = Color::hex(0x0b0e15);
+    let bg_top = if style == "minimal" { Color::hex(0x090b10) } else { Color::hex(0x131722) };
+    let bg_bot = Color::hex(0x06080d);
     p.scene.fill(
         phone,
         12.0,
         Fill::Linear { from: (phone.x, phone.y), to: (phone.x, phone.bottom()), start: bg_top, end: bg_bot },
     );
     p.scene.push_clip(phone, 12.0);
-    if square {
+    if style == "vinyl" {
+        let side = (pw - 14.0).min(phone.h * 0.44);
+        let cx = phone.x + (pw - side) * 0.5;
+        let cy = phone.y + 14.0;
+        let disc = Rect::new(cx, cy, side, side);
+        p.scene.fill(disc, side * 0.5, Color::hex(0x0a0b0f));
+        p.scene.stroke(disc, side * 0.5, 1.0, Color::WHITE.with_alpha(0.22));
+        let groove = Rect::new(cx + side * 0.14, cy + side * 0.14, side * 0.72, side * 0.72);
+        p.scene.stroke(groove, side * 0.36, 0.75, Color::WHITE.with_alpha(0.08));
+        let ls = side * 0.48;
+        let lbl = Rect::new(cx + (side - ls) * 0.5, cy + (side - ls) * 0.5, ls, ls);
+        match cover {
+            Some(c) => p.scene.image(c, lbl, ls * 0.5, 1.0),
+            None => p.scene.fill(lbl, ls * 0.5, acc.lerp(Color::hex(0x23293a), 0.55)),
+        }
+        let hs = (side * 0.12).max(4.0);
+        p.scene.fill(Rect::new(cx + (side - hs) * 0.5, cy + (side - hs) * 0.5, hs, hs), hs * 0.5, Color::hex(0x0a0b0f));
+        let ly = disc.bottom() + 7.0;
+        p.scene.fill(Rect::new(phone.x + pw * 0.22, ly, pw * 0.56, 3.0), 1.5, Color::WHITE.with_alpha(0.75));
+    } else if style == "minimal" {
+        let side = (pw * 0.44).min(phone.h * 0.26);
+        let cx = phone.x + (pw - side) * 0.5;
+        let cy = phone.y + 22.0;
+        let art = Rect::new(cx, cy, side, side);
+        match cover {
+            Some(c) => p.scene.image(c, art, 5.0, 1.0),
+            None => p.scene.fill(art, 5.0, acc.lerp(Color::hex(0x23293a), 0.65)),
+        }
+        p.scene.stroke(art, 5.0, 0.75, Color::WHITE.with_alpha(0.20));
+    } else if style == "square" {
         let side = (pw - 18.0).min(phone.h * 0.42);
         let cx = phone.x + (pw - side) * 0.5;
         let cy = phone.y + 14.0;
@@ -2873,10 +3017,10 @@ fn mobile_style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Optio
     p.scene.stroke(phone, 12.0, 1.0, Color::WHITE.with_alpha(0.18));
 }
 
-// Cadenza mini full-screen player preview (Edge-to-edge bleed vs Studio Square + live visualizer + bottom dock)
-fn style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<ImageId>, acc: Color) {
-    let bg_top = Color::hex(0x131724);
-    let bg_bot = Color::hex(0x0b0e16);
+// Cadenza mini full-screen player preview (Edge-to-edge bleed vs Studio Square vs Spinning Vinyl vs Minimal)
+fn style_picture(p: &mut Painter<'_>, r: Rect, style: &str, cover: Option<ImageId>, acc: Color) {
+    let bg_top = if style == "minimal" { Color::hex(0x090b10) } else { Color::hex(0x131724) };
+    let bg_bot = if style == "minimal" { Color::hex(0x05060a) } else { Color::hex(0x0b0e16) };
     p.scene.fill(
         r,
         10.0,
@@ -2894,7 +3038,46 @@ fn style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<Image
     p.scene.fill(Rect::new(r.x + 8.0, r.y + 7.0, 9.0, 9.0), 3.0, Color::WHITE.with_alpha(0.14));
     p.scene.fill(Rect::new(r.x + 20.0, r.y + 7.0, 9.0, 9.0), 3.0, Color::WHITE.with_alpha(0.14));
 
-    if square {
+    if style == "vinyl" {
+        let side = (half * 0.62).min(r.h * 0.56);
+        let cx = r.x + half * 0.52;
+        let cy = r.y + r.h * 0.44;
+        let disc = Rect::new(cx - side * 0.5, cy - side * 0.5, side, side);
+        p.scene.soft(disc.outset(8.0), side * 0.5 + 8.0, 16.0, acc.with_alpha(0.18));
+        p.scene.fill(disc, side * 0.5, Color::hex(0x0a0b0f));
+        p.scene.stroke(disc, side * 0.5, 1.0, Color::WHITE.with_alpha(0.24));
+        for f in [0.80_f32, 0.64] {
+            let gs = side * f;
+            p.scene.stroke(Rect::new(cx - gs * 0.5, cy - gs * 0.5, gs, gs), gs * 0.5, 0.75, Color::WHITE.with_alpha(0.08));
+        }
+        let ls = side * 0.48;
+        let lbl = Rect::new(cx - ls * 0.5, cy - ls * 0.5, ls, ls);
+        match cover {
+            Some(c) => p.scene.image(c, lbl, ls * 0.5, 1.0),
+            None => p.scene.fill(lbl, ls * 0.5, acc.lerp(Color::hex(0x23293a), 0.55)),
+        }
+        let hs = (side * 0.12).max(4.0);
+        p.scene.fill(Rect::new(cx - hs * 0.5, cy - hs * 0.5, hs, hs), hs * 0.5, Color::hex(0x0a0b0f));
+        let bar_y = disc.bottom() + 7.0;
+        p.scene.fill(Rect::new(disc.x, bar_y, side, 2.5), 1.25, Color::WHITE.with_alpha(0.18));
+        p.scene.fill(Rect::new(disc.x, bar_y, side * 0.55, 2.5), 1.25, acc);
+        p.scene.fill(Rect::new(cx - 4.0, bar_y + 6.0, 8.0, 4.0), 2.0, Color::WHITE.with_alpha(0.75));
+    } else if style == "minimal" {
+        let side = (half * 0.36).min(r.h * 0.34);
+        let cx = r.x + half * 0.52;
+        let cy = r.y + r.h * 0.42;
+        let card = Rect::new(cx - side * 0.5, cy - side * 0.5, side, side);
+        match cover {
+            Some(c) => p.scene.image(c, card, 5.0, 1.0),
+            None => p.scene.fill(card, 5.0, acc.lerp(Color::hex(0x23293a), 0.65)),
+        }
+        p.scene.stroke(card, 5.0, 0.8, Color::WHITE.with_alpha(0.22));
+        let bar_w = half * 0.58;
+        let bar_y = card.bottom() + 10.0;
+        p.scene.fill(Rect::new(cx - bar_w * 0.5, bar_y, bar_w, 2.2), 1.1, Color::WHITE.with_alpha(0.18));
+        p.scene.fill(Rect::new(cx - bar_w * 0.5, bar_y, bar_w * 0.52, 2.2), 1.1, acc);
+        p.scene.fill(Rect::new(cx - 4.0, bar_y + 6.0, 8.0, 3.5), 1.75, Color::WHITE.with_alpha(0.70));
+    } else if style == "square" {
         // soft ambient glow behind framed square cover
         let side = (half * 0.56).min(r.h * 0.52);
         let cx = r.x + half * 0.52;
@@ -2941,7 +3124,7 @@ fn style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<Image
     let rx = r.x + half + 10.0;
     let rw = (r.right() - rx - 12.0).max(20.0);
     let widths = [0.76, 0.92, 0.62, 0.78];
-    let alphas = if square { [0.95, 0.44, 0.24, 0.12] } else { [0.95, 0.52, 0.36, 0.26] };
+    let alphas = if style != "edge" { [0.95, 0.44, 0.24, 0.12] } else { [0.95, 0.52, 0.36, 0.26] };
     for (k, (&wf, &al)) in widths.iter().zip(alphas.iter()).enumerate() {
         let col = if k == 0 { acc.lerp(Color::WHITE, 0.65) } else { Color::WHITE };
         p.scene.fill(Rect::new(rx, r.y + 18.0 + k as f32 * 11.5, rw * wf, 4.5), 2.25, col.with_alpha(al));
@@ -3247,10 +3430,10 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
     let oled = super::settings_prefs::oled_mode_enabled(&shell.settings);
     let cover_tint = super::settings_prefs::cover_color_theming_enabled(&shell.settings);
     let cur_style_lbl = match super::settings_prefs::player_style(&shell.settings) {
-        "vinyl" => "Spinning Vinyl",
+        "vinyl" => "Vinyl",
         "minimal" => "Minimal",
-        "square" => "Studio Square",
-        _ => "Edge to edge",
+        "square" => "Card",
+        _ => "Full",
     };
 
     // One-tap Theme Presets
@@ -3316,7 +3499,7 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
                 .child(
                     row()
                         .size(44.0, 44.0)
-                        .radius(if cur_style_lbl == "Spinning Vinyl" { 22.0 } else { (cover_r * 0.65).clamp(4.0, 14.0) })
+                        .radius(if cur_style_lbl == "Vinyl" { 22.0 } else { (cover_r * 0.65).clamp(4.0, 14.0) })
                         .center()
                         .bg(preview_acc.with_alpha(0.20))
                         .stroke(1.0, preview_acc.with_alpha(0.55))

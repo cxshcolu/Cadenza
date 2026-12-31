@@ -2,6 +2,13 @@
 // all buffers are allocated once when the audio output opens so process() never allocates or locks
 
 use std::f32::consts::{PI, TAU};
+
+static LIVE_EIGHT_D_PHASE: AtomicU32 = AtomicU32::new(0);
+
+/// Live 8D panning phase (radians) directly from the audio DSP thread so UI orbit stays 100% in sync.
+pub fn eight_d_phase() -> f32 {
+    f32::from_bits(LIVE_EIGHT_D_PHASE.load(Ordering::Relaxed))
+}
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -366,6 +373,7 @@ impl EightD {
             self.phase = (self.phase + phase_step * block as f32) % TAU;
             f += block;
         }
+        LIVE_EIGHT_D_PHASE.store(self.phase.to_bits(), Ordering::Relaxed);
     }
 }
 

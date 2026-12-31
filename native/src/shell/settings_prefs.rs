@@ -128,7 +128,11 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "SoundCloud fallback", keywords: "soundcloud fallback backup stream rate limit", cat: Category::Playback, sub: None },
     SearchEntry { title: "Crossfade", keywords: "transition gapless fade blend mix sound deck audio lab", cat: Category::AudioLab, sub: Some("transition") },
     SearchEntry { title: "Lyrics source", keywords: "provider auto apple musixmatch lrclib", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Player style", keywords: "square cover edge full player look lyrics fade", cat: Category::NowPlaying, sub: None },
+    SearchEntry { title: "Player style", keywords: "full card vinyl minimal square cover edge player look", cat: Category::NowPlaying, sub: None },
+    SearchEntry { title: "Pure Black OLED mode", keywords: "oled black dark theme battery amoled", cat: Category::Appearance, sub: None },
+    SearchEntry { title: "Match cover color", keywords: "dynamic cover color accent tint theme", cat: Category::Appearance, sub: None },
+    SearchEntry { title: "Theme presets", keywords: "studio slate oled vinyl midnight glass minimal preset", cat: Category::Appearance, sub: None },
+    SearchEntry { title: "Zen lyrics & floating lyrics", keywords: "zen focus floating mini lyrics font style", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Discord", keywords: "rich presence status rpc", cat: Category::Integrations, sub: Some("discord") },
     SearchEntry { title: "Spotify", keywords: "spotify import playlist liked songs sync link url", cat: Category::Integrations, sub: Some("spotify") },
     SearchEntry { title: "Last.fm", keywords: "scrobble lastfm audioscrobbler", cat: Category::Integrations, sub: Some("lastfm") },
@@ -456,6 +460,15 @@ pub(crate) fn player_style(s: &AppSettings) -> &str {
     }
 }
 
+// the seekbar / timestamp style: "wavelength" | "wavey" | "simple"
+pub(crate) fn seekbar_style(s: &AppSettings) -> &str {
+    match pref_str(s, &["nowPlaying", "seekbarStyle"], "wavelength") {
+        "wavey" => "wavey",
+        "simple" => "simple",
+        _ => "wavelength",
+    }
+}
+
 // true for card-based player layouts (square, vinyl, minimal) instead of edge-to-edge dissolve
 pub(crate) fn square_player(s: &AppSettings) -> bool {
     matches!(player_style(s), "square" | "vinyl" | "minimal")
@@ -537,6 +550,38 @@ pub(crate) fn taste_artists(s: &AppSettings) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+pub(crate) fn followed_artists(s: &AppSettings) -> Vec<String> {
+    dig(&s.prefs, &["taste", "followedArtists"])
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_following_artist(s: &AppSettings, artist_name: &str) -> bool {
+    let target = artist_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    followed_artists(s).iter().any(|a| a.eq_ignore_ascii_case(target))
+}
+
+pub(crate) fn toggle_follow_artist(s: &mut AppSettings, artist_name: &str) -> bool {
+    let target = artist_name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let mut list = followed_artists(s);
+    if let Some(pos) = list.iter().position(|a| a.eq_ignore_ascii_case(target)) {
+        list.remove(pos);
+        set_pref(s, &["taste", "followedArtists"], json!(list));
+        false
+    } else {
+        list.insert(0, target.to_string());
+        set_pref(s, &["taste", "followedArtists"], json!(list));
+        true
+    }
 }
 
 pub(crate) fn profile_name(s: &AppSettings) -> String {

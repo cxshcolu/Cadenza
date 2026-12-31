@@ -26,13 +26,16 @@ const SETTLE: f32 = 0.28;
 const SUGGEST_SETTLE: f32 = 0.14;
 const SECTION_PREVIEW_LIMIT: usize = 5;
 
-pub const FILTERS: [(&str, Option<&str>); 6] = [
+pub const LIBRARY_FILTER_IDX: usize = 6;
+
+pub const FILTERS: [(&str, Option<&str>); 7] = [
     ("All", None),
     ("Songs", Some("songs")),
     ("Videos", Some("videos")),
     ("Albums", Some("albums")),
     ("Artists", Some("artists")),
     ("Playlists", Some("playlists")),
+    ("In My Library", Some("library")),
 ];
 
 // a category opened from the genre cards, shown as a page of its playlists
@@ -231,29 +234,35 @@ impl SearchPage {
             self.library_key = None;
         } else {
             self.refresh_library_hits(&query, library, local_tracks, hide_explicit);
-            let is_url = parse_youtube_url(&query).is_some();
-            if !is_url && query.chars().count() >= 2 && self.suggest_asked != query {
-                if now - self.typed_at > SUGGEST_SETTLE {
-                    self.suggest_asked = query.clone();
-                    actions.push(SearchAction::Suggest(query.clone()));
-                } else {
+            if self.filter == LIBRARY_FILTER_IDX {
+                // 0ms local-only search across Liked Songs, Playlists, Recent Plays, and Local Tracks
+                self.loading = false;
+                self.loading_more = false;
+            } else {
+                let is_url = parse_youtube_url(&query).is_some();
+                if !is_url && query.chars().count() >= 2 && self.suggest_asked != query {
+                    if now - self.typed_at > SUGGEST_SETTLE {
+                        self.suggest_asked = query.clone();
+                        actions.push(SearchAction::Suggest(query.clone()));
+                    } else {
+                        ui.keep_moving();
+                    }
+                }
+                let wanted = (query.clone(), self.filter);
+                let settled = is_url || now - self.typed_at > SETTLE;
+                let already_sent = self.loading && self.last_asked.as_ref() == Some(&wanted);
+                if (forced_submit || settled) && self.shown.as_ref() != Some(&wanted) && !already_sent {
+                    self.loading = true;
+                    self.loading_more = false;
+                    self.last_asked = Some(wanted);
+                    actions.push(SearchAction::Search {
+                        query: query.clone(),
+                        filter: FILTERS[self.filter].1,
+                        submit: forced_submit,
+                    });
+                } else if !settled && self.shown.as_ref() != Some(&wanted) {
                     ui.keep_moving();
                 }
-            }
-            let wanted = (query.clone(), self.filter);
-            let settled = is_url || now - self.typed_at > SETTLE;
-            let already_sent = self.loading && self.last_asked.as_ref() == Some(&wanted);
-            if (forced_submit || settled) && self.shown.as_ref() != Some(&wanted) && !already_sent {
-                self.loading = true;
-                self.loading_more = false;
-                self.last_asked = Some(wanted);
-                actions.push(SearchAction::Search {
-                    query: query.clone(),
-                    filter: FILTERS[self.filter].1,
-                    submit: forced_submit,
-                });
-            } else if !settled && self.shown.as_ref() != Some(&wanted) {
-                ui.keep_moving();
             }
         }
 
@@ -364,7 +373,7 @@ impl SearchPage {
             }
         }
 
-        if self.filter > 0 && !self.loading_more && ui.clicked(id("search-load-more")) {
+        if self.filter > 0 && self.filter != LIBRARY_FILTER_IDX && !self.loading_more && ui.clicked(id("search-load-more")) {
             if let (Some(Ok(found)), Some(filter_key)) = (&self.results, FILTERS[self.filter].1) {
                 if let Some(token) = found.continuation.clone() {
                     let q = self.query.trim().to_string();
@@ -508,6 +517,44 @@ impl SearchPage {
 
     fn results_view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, width: f32, query: &str, mode_fade: f32) -> El<'a> {
         let mut list = col().w(width).gap(6.0);
+        if self.filter == LIBRARY_FILTER_IDX {
+            let count = self.library_hits.len();
+            let count_label = if count == 1 {
+                "1 match · instant".to_string()
+            } else {
+                format!("{count} matches · instant")
+            };
+            list = list.child(
+                row()
+                    .w_full()
+                    .align_center()
+                    .justify_between()
+                    .margin(4.0, 4.0, 6.0, 4.0)
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .align_center()
+                            .child(icon("library", 14.0, crate::theme::accent()))
+                            .child(text("In My Library", bold(16.0, TEXT))),
+                    )
+                    .child(text(count_label, font(12.0, TEXT_SECONDARY))),
+            );
+            if self.library_hits.is_empty() {
+                list = list.child(
+                    text(
+                        "No matches in your liked songs, playlists, or recent plays.",
+                        font(14.0, TEXT_SECONDARY),
+                    )
+                    .margin(6.0, 0.0, 0.0, 4.0),
+                );
+            } else {
+                for (i, item) in self.library_hits.iter().enumerate() {
+                    list = list.child(result_row(ui, covers, item, id_at("search-lib", i), id_at("search-lib-more", i)));
+                }
+            }
+            return list.opacity(mode_fade).offset(0.0, 6.0 * (1.0 - mode_fade));
+        }
+
         let loading_dim = ui.flag(id("search-loading-dim"), self.loading, 0.22);
         let arrive = fade_progress(ui, self.results_at, 0.24);
         let top_id = self
@@ -1291,8 +1338,9 @@ fn match_library(snap: Option<&LibrarySnapshot>, local_tracks: &[LocalTrack], qu
         return Vec::new();
     }
 
-    let want_songs = matches!(filter, 0 | 1 | 2);
-    let want_playlists = matches!(filter, 0 | 5);
+    let is_lib_tab = filter == LIBRARY_FILTER_IDX;
+    let want_songs = is_lib_tab || matches!(filter, 0 | 1 | 2);
+    let want_playlists = is_lib_tab || matches!(filter, 0 | 5);
     let mut scored: Vec<(i32, YTItem)> = Vec::new();
 
     if want_songs {
@@ -1347,7 +1395,8 @@ fn match_library(snap: Option<&LibrarySnapshot>, local_tracks: &[LocalTrack], qu
     }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().take(4).map(|(_, item)| item).collect()
+    let limit = if is_lib_tab { 50 } else { 4 };
+    scored.into_iter().take(limit).map(|(_, item)| item).collect()
 }
 
 fn words_match(haystack: &str, words: &[String]) -> bool {
@@ -1466,6 +1515,14 @@ mod tests {
             forgotten_favorites: vec![],
             gacha_pool: vec![],
             recap: MonthRecap { month_label: String::new(), plays: 0, minutes: 0, top_songs: vec![], top_artists: vec![] },
+            all_time_recap: MonthRecap::default(),
+            monthly_recaps: vec![],
+            current_streak_days: 0,
+            longest_streak_days: 0,
+            night_owl_plays: 0,
+            early_bird_plays: 0,
+            most_played_songs: vec![],
+            recently_added_songs: vec![],
             device_playlists: vec![],
             lyrics_offsets: std::collections::HashMap::new(),
         }

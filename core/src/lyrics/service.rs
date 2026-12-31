@@ -175,6 +175,7 @@ impl LyricsService {
         tokio::pin!(deadline);
 
         let mut settle_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut settle_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -196,14 +197,37 @@ impl LyricsService {
                     };
                     pending = pending.saturating_sub(1);
                     if let Some(candidate) = candidate_opt {
-                        let is_good_word = candidate.lyrics.sync == LyricsSync::Word && !candidate.provider.is_chinese();
+                        let word_ok = candidate.lyrics.sync == LyricsSync::Word
+                            && !Self::is_syllable_split(&candidate.lyrics);
+                        let has_sub_lines = candidate
+                            .lyrics
+                            .lines
+                            .iter()
+                            .any(|l| l.sub_line.is_some() || !l.ruby.is_empty());
+                        let is_apple_word =
+                            candidate.provider == LyricsProvider::BetterLyrics && word_ok;
+                        let is_good_word = word_ok && !candidate.provider.is_chinese();
                         found.push(candidate);
-                        if settle_early && settle_timer.is_none() {
-                            if is_good_word {
+                        if settle_early {
+                            let desired_grace = if is_apple_word && has_sub_lines {
+                                // Apple Music already delivered word sync + embedded translations/transliterations
+                                Some(Duration::from_millis(1200))
+                            } else if is_apple_word {
+                                Some(Duration::from_millis(1500))
+                            } else if is_good_word {
                                 // give richer ttml providers (duet + backing + x-roman) enough grace time to arrive before picking
-                                settle_timer = Some(Box::pin(tokio::time::sleep(Duration::from_millis(2400))));
-                            } else if found.len() == 1 {
-                                settle_timer = Some(Box::pin(tokio::time::sleep(Duration::from_secs(4))));
+                                Some(Duration::from_millis(2400))
+                            } else if found.len() == 1 && settle_timer.is_none() {
+                                Some(Duration::from_secs(4))
+                            } else {
+                                None
+                            };
+                            if let Some(grace) = desired_grace {
+                                let target = tokio::time::Instant::now() + grace;
+                                if settle_deadline.map(|d| target < d).unwrap_or(true) {
+                                    settle_deadline = Some(target);
+                                    settle_timer = Some(Box::pin(tokio::time::sleep_until(target)));
+                                }
                             }
                         }
                     }
@@ -284,10 +308,11 @@ impl LyricsService {
         if raw.trim().is_empty() {
             return None;
         }
-        let lyrics = LyricsParser::parse(&raw, provider)?;
+        let mut lyrics = LyricsParser::parse(&raw, provider)?;
         if lyrics.lines.is_empty() {
             return None;
         }
+        Self::normalize_word_timings(&mut lyrics);
         let sample_text: String = lyrics
             .lines
             .iter()
@@ -481,21 +506,110 @@ impl LyricsService {
             };
             let word_ok = candidate.lyrics.sync == LyricsSync::Word && !Self::is_syllable_split(&candidate.lyrics);
             let has_bg = candidate.lyrics.lines.iter().any(|l| l.backing.is_some());
+            let has_sub_line = candidate.lyrics.lines.iter().any(|l| l.sub_line.is_some());
+            let has_ruby = candidate.lyrics.lines.iter().any(|l| !l.ruby.is_empty());
+            let apple_ttml_bonus: i64 = if candidate.provider == LyricsProvider::BetterLyrics && word_ok {
+                2
+            } else {
+                0
+            };
             let features: i64 = (if word_ok { 20 } else { 0 })
                 + (if candidate.lyrics.has_duet { 4 } else { 0 })
-                + (if has_bg { 2 } else { 0 });
+                + (if has_sub_line { 6 } else if has_ruby { 3 } else { 0 })
+                + (if has_bg { 2 } else { 0 })
+                + apple_ttml_bonus;
+            let duration_score: i64 = Self::duration_fit_score(&candidate.lyrics, query.duration);
             let order_score: i64 = if chinese_song && candidate.provider.is_chinese() {
                 (provider_count * 2).saturating_sub(candidate.order) as i64
             } else {
                 provider_count.saturating_sub(candidate.order) as i64
             };
-            script_score * 1_000_000 + timed_score * 100_000 + hindi_bonus + features * 1_000 + order_score
+            script_score * 1_000_000
+                + timed_score * 100_000
+                + duration_score * 10_000
+                + hindi_bonus
+                + features * 1_000
+                + order_score
         };
 
         pool.into_iter()
             .enumerate()
             .max_by_key(|(idx, c)| score(*idx, c))
             .map(|(_, c)| c.clone())
+    }
+
+    /// Normalizes overlapping or out-of-order word-sync timestamps so syllable highlight never jumps backward or freezes.
+    fn normalize_word_timings(lyrics: &mut Lyrics) {
+        fn fix_words(words: &mut [crate::lyrics::models::LyricWord], line_start: f64, line_end: Option<f64>) {
+            if words.is_empty() {
+                return;
+            }
+            let mut prev_start = line_start.max(0.0);
+            for i in 0..words.len() {
+                let mut s = words[i].start.max(0.0);
+                let mut e = words[i].end.max(0.0);
+                if i > 0 && s < prev_start {
+                    s = prev_start;
+                }
+                if i > 0 && s > words[i - 1].start && words[i - 1].end > s {
+                    words[i - 1].end = s;
+                }
+                if e < s + 0.04 {
+                    e = s + 0.04;
+                }
+                if let Some(le) = line_end {
+                    if le > s + 0.04 && e > le + 2.0 {
+                        e = le;
+                    }
+                }
+                words[i].start = s;
+                words[i].end = e;
+                prev_start = s;
+            }
+        }
+
+        for line in &mut lyrics.lines {
+            fix_words(&mut line.words, line.time, line.end);
+            if let Some(last) = line.words.last() {
+                if line.end.map(|e| e < last.end).unwrap_or(true) {
+                    line.end = Some(last.end);
+                }
+            }
+            if let Some(ref mut backing) = line.backing {
+                fix_words(&mut backing.words, backing.time, line.end);
+            }
+        }
+    }
+
+    /// Mirrors Mobile `_accuracyScore` duration fit: heavily penalizes wrong-duration synced lyrics.
+    fn duration_fit_score(lyrics: &Lyrics, song_duration: i64) -> i64 {
+        if !lyrics.is_synced || song_duration <= 35 || lyrics.lines.is_empty() {
+            return 0;
+        }
+        let first_sec = lyrics.lines.first().map(|l| l.time).unwrap_or(0.0);
+        let last_sec = lyrics
+            .lines
+            .last()
+            .map(|l| l.end.unwrap_or(l.time))
+            .unwrap_or(0.0);
+        let dur = song_duration as f64;
+        if first_sec >= dur {
+            -14
+        } else if last_sec > dur + 20.0 {
+            -12
+        } else if last_sec > dur + 14.0 {
+            -5
+        } else if last_sec < dur * 0.30 {
+            -9
+        } else if last_sec < dur * 0.45 {
+            -4
+        } else if (dur - last_sec).abs() <= 14.0 {
+            3
+        } else if (dur - last_sec).abs() <= 26.0 {
+            1
+        } else {
+            0
+        }
     }
 
     // rejects word timings broken into syllables, like ba and by with no space, so they don't beat real word timing
@@ -545,6 +659,7 @@ impl LyricsService {
         }
         const TABLES: &[(&str, &[&str])] = &[
             ("en", &["the", "and", "you", "that", "with", "for", "this", "have", "your", "when", "know", "just", "don't", "can't", "will", "from"]),
+            ("tl", &["ang", "mga", "ako", "ikaw", "siya", "hindi", "naman", "lang", "kung", "para", "saan", "mahal", "puso", "ngayon", "kahit", "sana", "bakit", "wala", "dito", "yung"]),
             ("id", &["yang", "dan", "aku", "kamu", "kau", "tidak", "tak", "ini", "itu", "untuk", "dengan", "kita", "dari", "bisa", "lagi", "cinta", "hati", "pernah"]),
             ("es", &["que", "los", "las", "por", "para", "con", "una", "como", "pero", "todo", "cuando", "amor", "quiero", "eres", "tengo", "siempre"]),
             ("fr", &["les", "des", "une", "que", "dans", "pour", "pas", "avec", "tout", "mais", "comme", "moi", "toi", "suis", "nous", "vous", "plus"]),

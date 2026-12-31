@@ -586,7 +586,7 @@ fn lyrics_view(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
 fn controls<'a>(shell: &mut Shell, ui: &mut Ui, time: f32) -> El<'a> {
     let (position, duration) = (shell.fp_seek_scrub.unwrap_or_else(|| shell.position()), shell.duration());
     let progress = if duration > 0.0 { (position / duration) as f32 } else { 0.0 };
-    let line = player::seek_line(ui, progress, shell.playing(), time);
+    let line = player::seek_line(ui, progress, shell.playing(), time, super::settings_prefs::seekbar_style(&shell.settings));
     let times = row()
         .justify_between()
         .margin(4.0, 0.0, 0.0, 0.0)

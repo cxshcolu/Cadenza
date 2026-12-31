@@ -797,7 +797,7 @@ fn draw_video_cinema(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sys
                     )
                     .child_if(shell.current.is_some(), || like_heart_button(ui, id("fp-like"), liked, 36.0, 10.0)),
             )
-            .child(seek_line(ui, progress, shell.playing(), time).margin(10.0, 0.0, 0.0, 0.0))
+            .child(seek_line(ui, progress, shell.playing(), time, super::settings_prefs::seekbar_style(&shell.settings)).margin(10.0, 0.0, 0.0, 0.0))
             .child(time_row(position, duration).margin(4.0, 0.0, 0.0, 0.0))
             .child(bottom_bar);
         ui.render(scene, text_system, overlay, full);
@@ -1146,7 +1146,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
     let (position, duration) = (shell.fp_seek_scrub.unwrap_or_else(|| shell.position()), shell.duration());
     let progress = if duration > 0.0 { (position / duration) as f32 } else { 0.0 };
 
-    let line = seek_line(ui, progress, shell.playing(), time);
+    let line = seek_line(ui, progress, shell.playing(), time, super::settings_prefs::seekbar_style(&shell.settings));
     let times = time_row(position, duration);
 
     // move both title/seek and transport down in lockstep so the seek bar can never overlap the buttons mid-transition
@@ -1204,90 +1204,166 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
         .child(transport)
 }
 
-// the waveform seekbar: 56 acoustic bars with smooth living pulse while playing, flattening subtly when paused, and a crisp playhead pin on hover/drag
-pub(super) fn seek_line<'a>(ui: &mut Ui, progress: f32, playing: bool, time: f32) -> El<'a> {
+// Three selectable seekbar styles ("wavelength" | "wavey" | "simple") with zero-twitch smooth wave animation from start to current timestamp
+pub(super) fn seek_line<'a>(ui: &mut Ui, progress: f32, playing: bool, time: f32, style: &str) -> El<'a> {
     let seek = id("fp-seek");
     let lit = if ui.dragging(seek) { 1.0 } else { hover(ui, seek) };
-    let wave = ui.flag(sub(seek, 50), playing, 0.32);
+    let wave = ui.flag(sub(seek, 50), playing, 0.35);
+    if playing || wave > 0.01 {
+        ui.keep_moving();
+    }
     let frac = progress.clamp(0.0, 1.0);
     let pointer_x = ui.input.pointer.map(|(x, _)| x);
     let hover_active = lit > 0.05;
+    let acc = crate::theme::accent();
+    let mode: u8 = match style {
+        "wavey" => 1,
+        "simple" => 2,
+        _ => 0,
+    };
 
     let waveform = paint(move |p: &mut Painter<'_>, r: Rect| {
-        const BARS: usize = 56;
         if r.w <= 4.0 {
             return;
         }
         let mid_y = r.y + r.h * 0.5;
-        let slot_w = r.w / BARS as f32;
-        let bar_w = (slot_w * 0.54).clamp(2.0, 4.0);
-        let max_h = r.h * (0.76 + 0.16 * lit);
-        let min_h = 3.5_f32;
         let played_x = r.x + r.w * frac;
 
+        if mode == 2 {
+            // Simple: clean straight rounded progress line + circular thumb
+            let track_h = 4.0 + 1.8 * lit;
+            p.scene.fill(
+                Rect::new(r.x, mid_y - track_h * 0.5, r.w, track_h),
+                track_h * 0.5,
+                Color::WHITE.with_alpha(0.22),
+            );
+            let fill_w = (played_x - r.x).clamp(0.0, r.w);
+            if fill_w > 0.5 {
+                p.scene.fill(
+                    Rect::new(r.x, mid_y - track_h * 0.5, fill_w, track_h),
+                    track_h * 0.5,
+                    Color::WHITE.with_alpha(0.95),
+                );
+            }
+            let thumb_r = 5.2 + 2.0 * lit;
+            p.scene.fill(
+                Rect::new(played_x - thumb_r, mid_y - thumb_r, thumb_r * 2.0, thumb_r * 2.0),
+                thumb_r,
+                Color::WHITE,
+            );
+            return;
+        }
+
+        if mode == 1 {
+            // Wavey: smooth continuous flowing sine-wave line from start (0) to current timestamp, flat after
+            let unplayed_w = (r.x + r.w - played_x).clamp(0.0, r.w);
+            if unplayed_w > 1.0 {
+                p.scene.fill(
+                    Rect::new(played_x, mid_y - 1.4, unplayed_w, 2.8),
+                    1.4,
+                    Color::WHITE.with_alpha(0.24),
+                );
+            }
+            let played_w = (played_x - r.x).clamp(0.0, r.w);
+            if played_w > 1.0 {
+                let amp = (4.2 - 1.4 * lit) * wave;
+                let stroke = 3.2 + 0.6 * lit;
+                let phase = time * 3.4;
+                let step = 1.6_f32;
+                let mut x = 0.0_f32;
+                while x <= played_w {
+                    let start_taper = (x / 10.0).clamp(0.0, 1.0);
+                    let end_taper = ((played_w - x) / 14.0).clamp(0.0, 1.0);
+                    let y = mid_y + (x * 0.145 - phase).sin() * amp * start_taper * end_taper;
+                    p.scene.fill(
+                        Rect::new(r.x + x - stroke * 0.5, y - stroke * 0.5, stroke, stroke),
+                        stroke * 0.5,
+                        Color::WHITE.with_alpha(0.95),
+                    );
+                    x += step;
+                }
+            }
+            let thumb_h = 13.0 + 4.0 * lit;
+            p.scene.fill(
+                Rect::new(played_x - 2.0, mid_y - thumb_h * 0.5, 4.0, thumb_h),
+                2.0,
+                Color::WHITE,
+            );
+            return;
+        }
+
+        // Wavelength: 56 calm acoustic bars with smooth traveling wave from start (0) to current timestamp
+        const BARS: usize = 56;
+        let slot_w = r.w / BARS as f32;
+        let bar_w = (slot_w * 0.54).clamp(2.0, 4.0);
+        let max_h = r.h * (0.78 + 0.12 * lit);
+        let min_h = 3.5_f32;
+        let phase = time * 3.4;
+
+        let mut heights = [0.0_f32; BARS];
         for i in 0..BARS {
             let t = i as f32 / (BARS - 1) as f32;
             let cx = r.x + slot_w * (i as f32 + 0.5);
-            let is_played = cx <= played_x;
-            let dist_head = (cx - played_x).abs();
-
-            // Musical multi-harmonic waveform contour
-            let contour = 0.44 + 0.56 * (t * PI).sin().clamp(0.15, 1.0);
-            let phrase = 0.68 + 0.32 * (t * PI * 5.0 + 0.7).sin().abs();
-            let detail = 0.48 + 0.52 * ((i as f32 * 1.73 + 0.4).sin() * (i as f32 * 0.61 + 1.1).cos()).abs();
+            let contour = 0.46 + 0.54 * (t * PI).sin().clamp(0.18, 1.0);
+            let phrase = 0.70 + 0.30 * (t * PI * 5.0 + 0.7).sin().abs();
+            let detail = 0.50 + 0.50 * ((i as f32 * 1.73 + 0.4).sin() * (i as f32 * 0.61 + 1.1).cos()).abs();
             let mut amp = (contour * phrase * detail).clamp(0.20, 1.0);
-
-            // Living pulse near the active playhead when playing, calm settle when paused
-            if wave > 0.01 {
-                let pulse = 1.0 + 0.10 * wave * (time * 3.1 + i as f32 * 0.42).sin();
-                let head_boost = if dist_head < slot_w * 2.4 {
-                    1.0 + 0.18 * wave * (1.0 - dist_head / (slot_w * 2.4))
-                } else {
-                    1.0
-                };
-                amp = (amp * pulse * head_boost).clamp(0.20, 1.0);
-            } else {
-                amp = (amp * 0.85).clamp(0.20, 1.0);
+            if wave > 0.01 && cx < played_x + 18.0 {
+                let edge = ((played_x + 14.0 - cx) / 26.0).clamp(0.0, 1.0);
+                let smooth_edge = edge * edge * (3.0 - 2.0 * edge);
+                let wave_val = 0.74 + 0.26 * ((cx - r.x) * 0.048 - phase).sin();
+                amp = (amp * (1.0 + (wave_val - 1.0) * wave * smooth_edge)).clamp(0.16, 1.0);
             }
-
-            // Subtle magnification under hovered pointer
-            let mut hovered_bar = false;
             if let Some(px) = pointer_x.filter(|_| hover_active) {
                 let dp = (cx - px).abs();
                 if dp < slot_w * 2.2 {
-                    let boost = 1.0 + 0.22 * lit * (1.0 - dp / (slot_w * 2.2));
-                    amp = (amp * boost).clamp(0.22, 1.0);
-                    hovered_bar = px > played_x && cx <= px;
+                    amp = (amp * (1.0 + 0.18 * lit * (1.0 - dp / (slot_w * 2.2)))).clamp(0.20, 1.0);
                 }
             }
-
-            let h = min_h + (max_h - min_h) * amp;
-            let bar_rect = Rect::new(cx - bar_w * 0.5, mid_y - h * 0.5, bar_w, h);
-            let col = if is_played {
-                Color::WHITE.with_alpha(0.95)
-            } else if hovered_bar {
-                Color::WHITE.with_alpha(0.46)
-            } else {
-                Color::WHITE.with_alpha(0.24)
-            };
-            p.scene.fill(bar_rect, bar_w * 0.5, col);
+            heights[i] = min_h + (max_h - min_h) * amp;
         }
 
-        // Crisp vertical playhead pin on hover/drag
+        for (i, &h) in heights.iter().enumerate() {
+            let cx = r.x + slot_w * (i as f32 + 0.5);
+            let bar_rect = Rect::new(cx - bar_w * 0.5, mid_y - h * 0.5, bar_w, h);
+            let hovered = pointer_x.is_some_and(|px| hover_active && px > played_x && cx <= px);
+            p.scene.fill(bar_rect, bar_w * 0.5, Color::WHITE.with_alpha(if hovered { 0.42 } else { 0.22 }));
+        }
+
+        let clip_w = (played_x - r.x).clamp(0.0, r.w);
+        if clip_w > 0.5 {
+            p.scene.push_clip(Rect::new(r.x, r.y, clip_w, r.h), 0.0);
+            for (i, &h) in heights.iter().enumerate() {
+                let cx = r.x + slot_w * (i as f32 + 0.5);
+                if cx - bar_w * 0.5 > played_x {
+                    break;
+                }
+                let bar_rect = Rect::new(cx - bar_w * 0.5, mid_y - h * 0.5, bar_w, h);
+                p.scene.fill(bar_rect, bar_w * 0.5, Color::WHITE.with_alpha(0.95));
+            }
+            p.scene.pop_clip();
+        }
+
         if lit > 0.05 {
             let pin_h = r.h * 0.96;
             let pin_w = 2.6 + 0.8 * lit;
+            p.scene.soft(
+                Rect::new(played_x - 6.0, mid_y - pin_h * 0.5, 12.0, pin_h),
+                6.0,
+                10.0,
+                acc.with_alpha(0.35 * lit),
+            );
             p.scene.fill(
                 Rect::new(played_x - pin_w * 0.5, mid_y - pin_h * 0.5, pin_w, pin_h),
                 pin_w * 0.5,
-                Color::WHITE.with_alpha(0.85 + 0.15 * lit),
+                Color::WHITE.with_alpha(0.88 + 0.12 * lit),
             );
         }
     })
     .w_full()
     .h_full();
 
-    div().id(seek).h(26.0).w_full().child(waveform)
+    div().id(seek).h(28.0).w_full().child(waveform)
 }
 
 // how far in the song is and how long it runs, at either end of the seek line

@@ -242,6 +242,12 @@ impl InnerTube {
         if let Some(obj) = body.as_object_mut() {
             let mut context = client.context(visitor);
             if let Some(context_obj) = context.as_object_mut() {
+                if client.client_screen == Some("EMBED") {
+                    context_obj.insert(
+                        "thirdParty".to_string(),
+                        json!({ "embedUrl": "https://www.youtube.com/" }),
+                    );
+                }
                 if let Some(po_token) = &*self.po_token.read().await {
                     context_obj.insert("poToken".to_string(), json!(po_token));
                 }
@@ -1272,12 +1278,48 @@ impl InnerTube {
         }
 
         let mut reasons = Vec::new();
-        // VISION_OS & IPAD_OS work reliably without login; ANDROID_VR is a fallback.
-        // Try whichever client worked last first (sticky profile).
+        // Proven fallback chain covering studio tracks AND rare meme/indie/UGC uploads:
+        // VISION_OS -> ANDROID_VR -> IPAD_OS -> IOS_MUSIC -> TV_EMBEDDED -> ANDROID_TESTSUITE -> WEB_EMBEDDED_PLAYER
+        const ANDROID_TESTSUITE: YouTubeClient = YouTubeClient {
+            name: "ANDROID_TESTSUITE",
+            version: "1.9",
+            id: "30",
+            user_agent: "com.google.android.youtube/1.9 (Linux; U; Android 11) gzip",
+            os_name: Some("Android"),
+            os_version: Some("11"),
+            device_make: None,
+            device_model: None,
+            api_origin: "https://www.youtube.com",
+            api_format_version: "2",
+            client_screen: Some("WATCH"),
+            platform: Some("MOBILE"),
+            own_visitor_id: true,
+            send_origin_headers: false,
+        };
+        const WEB_EMBEDDED_PLAYER: YouTubeClient = YouTubeClient {
+            name: "WEB_EMBEDDED_PLAYER",
+            version: "1.20260707.01.00",
+            id: "56",
+            user_agent: YouTubeClient::WEB_USER_AGENT,
+            os_name: None,
+            os_version: None,
+            device_make: None,
+            device_model: None,
+            api_origin: "https://www.youtube.com",
+            api_format_version: "1",
+            client_screen: Some("EMBED"),
+            platform: None,
+            own_visitor_id: false,
+            send_origin_headers: true,
+        };
         let pool = [
             YouTubeClient::VISION_OS,
-            YouTubeClient::IPAD_OS,
             YouTubeClient::ANDROID_VR,
+            YouTubeClient::IPAD_OS,
+            YouTubeClient::IOS_MUSIC,
+            YouTubeClient::TV_EMBEDDED,
+            ANDROID_TESTSUITE,
+            WEB_EMBEDDED_PLAYER,
         ];
         let start_idx = (*self.last_working_client.read().await).min(pool.len() - 1);
         let order: Vec<usize> = (0..pool.len()).map(|off| (start_idx + off) % pool.len()).collect();
@@ -1297,9 +1339,10 @@ impl InnerTube {
                 Ok(r) => r,
                 Err(reason) => {
                     let lower = reason.to_lowercase();
+                    // Only put a client on global cooldown for IP/rate-limit/bot errors,
+                    // not for per-video LOGIN_REQUIRED/UNPLAYABLE on a single UGC/meme upload.
                     if lower.contains("429")
                         || lower.contains("403")
-                        || lower.contains("login_required")
                         || lower.contains("not a bot")
                         || lower.contains("too many")
                     {
@@ -1316,11 +1359,19 @@ impl InnerTube {
                 reasons.push(format!("{}: no playable stream found", client.name));
                 continue;
             };
-            // Verify stream serves past 1 MB on IPAD_OS and fallback clients; VISION_OS serves full tracks directly
-            let needs_probe = client.name != "VISIONOS";
-            let (whole, patched_init) = if needs_probe {
+            // Verify stream serves past 1 MB on iOS/iPadOS (and sized non-VISIONOS streams);
+            // for unsized muxed formats on meme/UGC uploads, probe byte 0..=1023 so short clips never falsely fail.
+            let is_ios = client.name == "IOS" || client.name == "IOS_MUSIC";
+            let needs_end_probe = is_ios || (client.name != "VISIONOS" && size.is_some_and(|s| s > 1024));
+            let needs_start_probe = !needs_end_probe && client.name != "VISIONOS";
+            let (whole, patched_init) = if needs_end_probe {
                 tokio::join!(
                     self.serves_whole_song(&info, size),
+                    self.fetch_patched_init(&info, init_end)
+                )
+            } else if needs_start_probe {
+                tokio::join!(
+                    self.serves_first_bytes(&info),
                     self.fetch_patched_init(&info, init_end)
                 )
             } else {
@@ -1417,6 +1468,22 @@ impl InnerTube {
         Ok(response)
     }
 
+    // verifies the stream URL returns audio bytes at offset 0 (used for unsized muxed UGC/meme streams)
+    async fn serves_first_bytes(&self, info: &StreamInfo) -> bool {
+        let mut req = self
+            .play_http()
+            .get(&info.url)
+            .header("Range", "bytes=0-1023")
+            .timeout(Duration::from_secs(8));
+        for (k, v) in &info.headers {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
     // ipad links answer 403 past their first megabyte, and webkit then plays silence until the song's full length
     async fn serves_whole_song(&self, info: &StreamInfo, size: Option<u64>) -> bool {
         // without a size, ask well past that first megabyte, where a song shorter than that answers 416
@@ -1502,13 +1569,25 @@ impl InnerTube {
             })
             .collect();
 
+        // Fallback to muxed formats (video/mp4 with AAC audio) when adaptiveFormats lacks audio-only URLs
+        // (common on rare meme/UGC uploads or embedded player responses).
+        if audio.is_empty() {
+            audio = streaming
+                .get("formats")
+                .array()
+                .iter()
+                .filter(|f| {
+                    let mime = f.get("mimeType").string().unwrap_or_default();
+                    supported_muxed_audio_mime(&mime)
+                        && f.get("url").string().is_some()
+                })
+                .collect();
+        }
+
         // aac in mp4 wins whenever there is one, and webm opus is only the fallback for a client that offers no mp4
         audio.sort_by_key(|f| {
-            let is_mp4 = f
-                .get("mimeType")
-                .string()
-                .unwrap_or_default()
-                .starts_with("audio/mp4");
+            let mime = f.get("mimeType").string().unwrap_or_default();
+            let is_mp4 = mime.starts_with("audio/mp4") || mime.starts_with("video/mp4");
             let bitrate = f.get("bitrate").int().unwrap_or(0);
             (if is_mp4 { 1 } else { 0 }, bitrate)
         });
@@ -1518,14 +1597,20 @@ impl InnerTube {
             "low" => audio
                 .iter()
                 .copied()
-                .filter(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
+                .filter(|f| {
+                    let m = f.get("mimeType").string().unwrap_or_default();
+                    m.starts_with("audio/mp4") || m.starts_with("video/mp4")
+                })
                 .min_by_key(|f| f.get("bitrate").int().unwrap_or(i64::MAX))
                 .or_else(|| audio.first().copied()),
             "medium" => {
                 let mp4s: Vec<&Json> = audio
                     .iter()
                     .copied()
-                    .filter(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
+                    .filter(|f| {
+                        let m = f.get("mimeType").string().unwrap_or_default();
+                        m.starts_with("audio/mp4") || m.starts_with("video/mp4")
+                    })
                     .collect();
                 mp4s.iter()
                     .rev()
@@ -1541,7 +1626,10 @@ impl InnerTube {
                     audio
                         .iter()
                         .copied()
-                        .find(|f| f.get("mimeType").string().unwrap_or_default().starts_with("audio/mp4"))
+                        .find(|f| {
+                            let m = f.get("mimeType").string().unwrap_or_default();
+                            m.starts_with("audio/mp4") || m.starts_with("video/mp4")
+                        })
                         .or_else(|| audio.first().copied())
                 }
             }
@@ -1549,7 +1637,7 @@ impl InnerTube {
 
         let url = format.get("url").string()?;
         let mime = format.get("mimeType").string().unwrap_or_default();
-        let codec = if mime.starts_with("audio/mp4") {
+        let codec = if mime.starts_with("audio/mp4") || mime.starts_with("video/mp4") {
             "AAC".to_string()
         } else {
             "Opus".to_string()
@@ -2320,6 +2408,22 @@ fn supported_audio_mime(mime: &str) -> bool {
         return codecs.is_none() || lists("mp4a.40.2");
     }
     lower.starts_with("audio/webm") && lists("opus")
+}
+
+// muxed fallback for rare meme/UGC uploads where adaptiveFormats has no audio-only stream
+fn supported_muxed_audio_mime(mime: &str) -> bool {
+    if supported_audio_mime(mime) {
+        return true;
+    }
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("video/mp4") {
+        let codecs = lower.split_once("codecs=").map(|(_, c)| c.trim_matches(['\'', '"', ' ']).to_string());
+        return codecs.is_none()
+            || codecs
+                .as_deref()
+                .is_some_and(|c| c.split(',').any(|t| t.trim() == "mp4a.40.2"));
+    }
+    false
 }
 
 #[cfg(test)]

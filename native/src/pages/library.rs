@@ -39,11 +39,19 @@ pub fn parse_cover_choice(raw: Option<&str>) -> Option<CoverChoice> {
     }
 }
 
+// Smart auto-playlists generated automatically from listening history and likes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartPlaylist {
+    MostPlayed,
+    RecentlyAdded,
+}
+
 // what clicking inside the library page asked the shell to do
 #[derive(Clone, Debug)]
 pub enum LibraryAction {
     None,
     Open(Opened),
+    OpenSmartPlaylist(SmartPlaylist),
     OpenPicker(String),
     ClosePicker,
     SetCover { playlist_id: String, cover: Option<String> },
@@ -165,6 +173,7 @@ impl LibraryPage {
             // playing and the song menu are the shell's to do
             // the shell answers these itself
             LibraryAction::Play(..)
+            | LibraryAction::OpenSmartPlaylist(_)
             | LibraryAction::Menu(_)
             | LibraryAction::NewPlaylist
             | LibraryAction::OpenLocal
@@ -205,6 +214,28 @@ impl LibraryPage {
                 let mut tiles = row().wrap().align_start().gap(TILE_GAP).margin(22.0, 0.0, 0.0, 0.0);
                 tiles = tiles
                     .child(liked_tile(ui, covers, snap, &mut action))
+                    .child(smart_tile(
+                        ui,
+                        "lib-smart-most-played",
+                        "Most Played",
+                        snap.most_played_songs.len(),
+                        "chart",
+                        Color::hex(0xf59e0b),
+                        Color::hex(0x241910),
+                        SmartPlaylist::MostPlayed,
+                        &mut action,
+                    ))
+                    .child(smart_tile(
+                        ui,
+                        "lib-smart-recently-added",
+                        "Recently Added",
+                        snap.recently_added_songs.len(),
+                        "clock",
+                        Color::hex(0x38bdf8),
+                        Color::hex(0x101e2b),
+                        SmartPlaylist::RecentlyAdded,
+                        &mut action,
+                    ))
                     .child(downloads_tile(ui, downloads_count, &mut action))
                     .child(local_tile(ui, &mut action));
                 // Sort user playlists so the most recently played playlist sits right after Local files
@@ -336,6 +367,62 @@ fn chips<'a>(ui: &mut Ui, on: usize) -> El<'a> {
         );
     }
     strip
+}
+
+// Smart auto-playlist tile (Most Played / Recently Added)
+#[allow(clippy::too_many_arguments)]
+fn smart_tile<'a>(
+    ui: &mut Ui,
+    key: &'static str,
+    title: &'static str,
+    count: usize,
+    glyph: &'static str,
+    tint: Color,
+    deep: Color,
+    kind: SmartPlaylist,
+    action: &mut LibraryAction,
+) -> El<'a> {
+    let me = id(key);
+    if ui.clicked(me) {
+        *action = LibraryAction::OpenSmartPlaylist(kind);
+    }
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.02, 0.96);
+    let art = row()
+        .size(ART_SIZE, ART_SIZE)
+        .radius(ART_RADIUS)
+        .center()
+        .bg_vertical(tint.lerp(deep, 0.62), Color::hex(0x10131c))
+        .stroke(1.0, Color::WHITE.with_alpha(0.09 + 0.08 * lit))
+        .child(
+            row()
+                .size(56.0, 56.0)
+                .radius(16.0)
+                .center()
+                .bg(tint.with_alpha(0.18))
+                .child(icon(glyph, 26.0, tint)),
+        );
+    let sub = if count == 0 {
+        "Smart playlist".to_string()
+    } else {
+        format!("Smart · {}", song_count(count))
+    };
+    col()
+        .id(me)
+        .w(TILE_W)
+        .no_shrink()
+        .p(TILE_PAD)
+        .radius(16.0)
+        .bg(Color::WHITE.with_alpha(0.05 * lit))
+        .scale(press)
+        .child(art)
+        .child(
+            col()
+                .margin(10.0, 0.0, 0.0, 0.0)
+                .min_w(0.0)
+                .child(text(title, bold(13.5, TEXT).lines(1)))
+                .child(text(sub, font(12.0, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
+        )
 }
 
 // Dedicated offline Downloaded Music playlist card inside Library
@@ -836,7 +923,7 @@ fn cover_picker<'a>(
         .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
         .child(picker_row(ui, pick_picture, "album", "Choose a picture…", using_picked))
         .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
-        .child(picker_row(ui, clear_cover, "sparkles", "Use default Backdrop", using_backdrop))
+        .child(picker_row(ui, clear_cover, "sparkles", "Use Default", using_backdrop))
         .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
         .child(picker_row(ui, pin, "pin", if playlist.is_pinned { "Unpin" } else { "Pin to the top" }, false))
         .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))

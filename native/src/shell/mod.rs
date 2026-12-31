@@ -38,7 +38,7 @@ mod sleep_timer;
 mod song_details;
 mod speed_menu;
 mod splash;
-mod stats;
+pub(crate) mod stats;
 mod steer;
 mod sidebar;
 mod toast;
@@ -1527,6 +1527,16 @@ impl Shell {
                 self.home.set_feed(Feed::Failed);
             }
             Reply::Image { key, pixels } => {
+                // Live cover-color accent extraction when "Match cover color" is enabled
+                if settings_prefs::cover_color_theming_enabled(&self.settings) {
+                    if let (Some(cur), Some(px)) = (self.current.as_ref(), pixels.as_ref()) {
+                        if !cur.thumbnail.is_empty() && key.starts_with(cur.thumbnail.as_str()) {
+                            if let Some(hex) = dominant_accent_hex(&px.rgba) {
+                                crate::theme::ACCENT_HEX.store(hex, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
                 // drop decoded bitmaps that land while hidden so pending images never pile up in ram
                 if !self.hidden {
                     while self.pending_images.len() >= 64 {
@@ -2385,6 +2395,58 @@ impl Shell {
             subtitle: format!("Made for you by Cadenza · {}", mix.artists_label),
             cover,
             songs: mix.songs,
+        }));
+        self.closing_route = None;
+        self.route_from = from;
+        self.route = Some(page);
+    }
+
+    // opens a Smart Auto-Playlist (Most Played or Recently Added) immediately as a full playlist page
+    pub fn open_smart_playlist(&mut self, kind: crate::pages::library::SmartPlaylist, from: Option<Rect>) {
+        let Some(snap) = self.library.snapshot().cloned() else {
+            self.toast("Library is still loading.".into());
+            return;
+        };
+        let (id_str, title, subtitle, songs) = match kind {
+            crate::pages::library::SmartPlaylist::MostPlayed => {
+                let list = if !snap.most_played_songs.is_empty() {
+                    snap.most_played_songs
+                } else {
+                    snap.recap.top_songs.into_iter().map(|e| e.song).collect()
+                };
+                (
+                    "cadenza-smart-most-played",
+                    "Most Played".to_string(),
+                    "Smart auto-playlist · Your highest-play tracks".to_string(),
+                    list,
+                )
+            }
+            crate::pages::library::SmartPlaylist::RecentlyAdded => {
+                let list = if !snap.recently_added_songs.is_empty() {
+                    snap.recently_added_songs
+                } else {
+                    snap.liked_songs.into_iter().take(50).collect()
+                };
+                (
+                    "cadenza-smart-recently-added",
+                    "Recently Added".to_string(),
+                    "Smart auto-playlist · Your newest liked tracks".to_string(),
+                    list,
+                )
+            }
+        };
+        let cover = songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
+        let opened = Opened {
+            id: CollectionId::Playlist(id_str.to_string()),
+            title: title.clone(),
+            cover: cover.clone(),
+        };
+        let mut page = CollectionPage::new(opened);
+        page.loaded = Some(Ok(crate::backend::Collection {
+            title,
+            subtitle,
+            cover,
+            songs,
         }));
         self.closing_route = None;
         self.route_from = from;
@@ -3368,11 +3430,12 @@ impl Shell {
         self.artist_banner_visible = ui.scroll_offset(id("artist")) < ArtistView::hero_height(main.h);
         let fade_id = sub(id("artist-canvas-fade"), id(&view.id));
         let fade = ui.flag(fade_id, live.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.6 } else { 0.0 });
+        let following = settings_prefs::is_following_artist(&self.settings, &view.name);
         let clicked_rect = ui.clicked_rect();
         let (action, picks) = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
             let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-            let (el, action) = view.view(ui, &mut covers, &frame, main, m.corner_top + 4.0, live, fade);
+            let (el, action) = view.view(ui, &mut covers, &frame, main, m.corner_top + 4.0, live, fade, following);
             ui.render(scene, text, el, main);
             (action, covers.take())
         };
@@ -3406,6 +3469,19 @@ impl Shell {
                 Some(first) => self.pick(first),
                 None => self.toast("There aren't any songs to start a radio from yet.".into()),
             },
+            ArtistAction::ToggleFollow => {
+                if let Some(a) = self.artist.as_ref() {
+                    let artist_name = a.name.clone();
+                    let now_following = settings_prefs::toggle_follow_artist(&mut self.settings, &artist_name);
+                    self.backend.update_settings(self.settings.clone());
+                    self.backend.recommend(self.settings.hide_explicit);
+                    self.toast(if now_following {
+                        format!("Following {artist_name}")
+                    } else {
+                        format!("Unfollowed {artist_name}")
+                    });
+                }
+            }
             ArtistAction::Open(item) => {
                 if let Some(opened) = crate::pages::opens(&item) {
                     self.open(opened, clicked_rect);
@@ -3433,6 +3509,7 @@ impl Shell {
         let clicked_rect = ui.clicked_rect().or_else(|| ui.input.pointer.map(|(x, y)| Rect::new(x - 84.0, y - 84.0, 168.0, 168.0)));
         match self.tab {
             Tab::Home => {
+                self.home.update_mood(ui);
                 let playing = self.playing();
                 match self.home.update_hero(ui, main.h, self.current.as_ref(), playing, time) {
                     HeroAction::Play(song) => self.pick(song),
@@ -3551,6 +3628,9 @@ impl Shell {
                         self.tab = Tab::Local;
                         self.backend.local_tracks();
                     }
+                    LibraryAction::OpenSmartPlaylist(kind) => {
+                        self.open_smart_playlist(kind, clicked_rect);
+                    }
                     other => {
                         if let Some(opened) = self.library.handle(other, &self.backend) {
                             self.open(opened, clicked_rect);
@@ -3596,10 +3676,35 @@ impl Shell {
             Tab::Stats => {
                 let local_count = self.local.tracks.len();
                 let snap = self.library.snapshot().cloned();
+                let has_account = !self
+                    .settings
+                    .prefs
+                    .pointer("/account/cadenzaId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty();
+                let has_discord = !self
+                    .settings
+                    .prefs
+                    .pointer("/integrations/discord/accessToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty()
+                    || self.connect_session.is_some();
+                let uses_lossless = self.settings.audio_quality == "lossless";
                 let (action, picks) = {
                     let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                     let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                    let (view, action) = crate::pages::stats::view(ui, &mut covers, &frame, snap.as_ref(), local_count);
+                    let (view, action) = crate::pages::stats::view(
+                        ui,
+                        &mut covers,
+                        &frame,
+                        snap.as_ref(),
+                        local_count,
+                        has_account,
+                        has_discord,
+                        uses_lossless,
+                    );
                     ui.render(scene, text, view, main);
                     (action, covers.take())
                 };
@@ -3772,6 +3877,31 @@ impl Shell {
                     self.toast(format!("Added \"{title}\" to {playlist_title}."));
                 }
             }
+            Action::CleanDuplicates(removed) => {
+                if let CollectionId::Playlist(pid) = &reload {
+                    let n = removed.len();
+                    let mut readd_once: Vec<SongItem> = Vec::new();
+                    let mut seen_readd: HashSet<String> = HashSet::new();
+                    for (song, id_still_kept) in removed {
+                        self.backend.playlist(PlaylistEdit::Remove {
+                            song_id: song.id.clone(),
+                            playlist_id: pid.clone(),
+                        });
+                        if id_still_kept && seen_readd.insert(song.id.clone()) {
+                            readd_once.push(song);
+                        }
+                    }
+                    if !readd_once.is_empty() {
+                        self.backend.playlist(PlaylistEdit::AddAll {
+                            songs: readd_once,
+                            playlist_id: pid.clone(),
+                            name: playlist_title.clone(),
+                        });
+                    }
+                    let plural = if n == 1 { "duplicate" } else { "duplicates" };
+                    self.toast(format!("Removed {n} {plural} from {playlist_title}."));
+                }
+            }
             Action::EditDetails => {
                 if let CollectionId::Playlist(pid) = &reload {
                     playlist_form::open_edit(self, pid);
@@ -3798,7 +3928,7 @@ impl Shell {
             Action::ResetBackdrop => {
                 if let CollectionId::Playlist(pid) = &reload {
                     self.backend.set_playlist_cover(pid.clone(), None);
-                    self.toast("Cover reset to default Backdrop.".into());
+                    self.toast("Cover reset to default.".into());
                 }
             }
             Action::TogglePin => {
@@ -3942,4 +4072,40 @@ fn draw_cadenza_ptr_mark(scene: &mut Scene, cx: f32, cy: f32, r: f32, pull_frac:
         let bh = h * (0.65 + 0.35 * pull_frac.max(spin_t));
         scene.fill(Rect::new(cx + dx - 1.3, cy - bh * 0.5, 2.6, bh), 1.3, fg);
     }
+}
+
+/// Samples a vibrant, readable accent color from decoded RGBA cover art bytes.
+fn dominant_accent_hex(rgba: &[u8]) -> Option<u32> {
+    if rgba.len() < 16 {
+        return None;
+    }
+    let step = ((rgba.len() / 4) / 256).max(1) * 4;
+    let (mut best_score, mut best_rgb) = (0.0_f32, [245u8, 166u8, 35u8]);
+    let mut i = 0;
+    while i + 3 < rgba.len() {
+        let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+        i += step;
+        if a < 180 {
+            continue;
+        }
+        let rf = r as f32 / 255.0;
+        let gf = g as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let lum = (max + min) * 0.5;
+        let sat = if max > 0.01 { (max - min) / max } else { 0.0 };
+        if lum < 0.22 || lum > 0.85 {
+            continue;
+        }
+        let score = sat * (1.0 - (lum - 0.58).abs() * 1.4);
+        if score > best_score {
+            best_score = score;
+            best_rgb = [r, g, b];
+        }
+    }
+    if best_score < 0.12 {
+        return None;
+    }
+    Some(((best_rgb[0] as u32) << 16) | ((best_rgb[1] as u32) << 8) | (best_rgb[2] as u32))
 }

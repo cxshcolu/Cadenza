@@ -38,6 +38,7 @@ pub struct CollectionPage {
     pub editable: bool,
     pub add_open: bool,
     pub add_query: String,
+    pub filter_query: String,
     pub menu_open: bool,
     pub delete_armed: bool,
 }
@@ -52,6 +53,8 @@ pub enum Action {
     Menu(usize, bool),
     // adds a song directly to this editable playlist
     AddSong(SongItem),
+    // 1-tap clean duplicates on user playlists (removed duplicate songs, and whether their ID still exists in kept songs)
+    CleanDuplicates(Vec<(SongItem, bool)>),
     // offline downloads for the whole playlist
     DownloadPlaylist,
     RemovePlaylistDownloads,
@@ -74,6 +77,7 @@ impl CollectionPage {
             editable: false,
             add_open: false,
             add_query: String::new(),
+            filter_query: String::new(),
             menu_open: false,
             delete_armed: false,
         }
@@ -82,7 +86,7 @@ impl CollectionPage {
     // reads a drag on your own playlist's rows, and a drop moves the song on the page at once so this frame already draws the new order
     pub fn reorder(&mut self, ui: &mut Ui) -> (Reorder, Option<(String, String)>) {
         let count = self.collection().map_or(0, |c| c.songs.len());
-        if !self.editable || count == 0 {
+        if !self.editable || count == 0 || !self.filter_query.trim().is_empty() {
             return (Reorder::default(), None);
         }
         let drag = ui.reorder(id("collection-rows"), count, STRIDE, |i| id_at("collection-grip", i));
@@ -197,6 +201,15 @@ impl CollectionPage {
         }
         if ui.clicked(id("collection-retry")) {
             action = Action::Retry;
+        }
+        if self.editable && (ui.clicked(id("collection-clean-dups")) || ui.clicked(id("col-menu-clean-dups"))) {
+            self.menu_open = false;
+            if let Some(Ok(col)) = self.loaded.as_mut() {
+                let removed = deduplicate_songs(&mut col.songs);
+                if !removed.is_empty() {
+                    action = Action::CleanDuplicates(removed);
+                }
+            }
         }
         if self.editable && ui.clicked(id("collection-add-toggle")) {
             self.add_open = !self.add_open;
@@ -320,6 +333,36 @@ impl CollectionPage {
         } else {
             None
         };
+
+        // In-playlist Search filter input (shown whenever the collection has tracks)
+        let has_tracks = !self.songs().is_empty();
+        let filter_input = if has_tracks {
+            let (field, _, _) = text_field(
+                ui,
+                id("collection-filter-q"),
+                &mut self.filter_query,
+                TextFieldOpts {
+                    placeholder: "Filter tracks in this playlist…",
+                    max_len: 100,
+                    font_size: 13.0,
+                    height: 36.0,
+                    radius: 10.0,
+                    px: 13.0,
+                    icon_size: 13.5,
+                    border: true,
+                    tracking: -0.01,
+                    icon: Some("search"),
+                    clearable: true,
+                    bg: Some(Color::WHITE.with_alpha(0.05)),
+                    ..TextFieldOpts::default()
+                },
+            );
+            Some(field)
+        } else {
+            None
+        };
+
+        let dup_count = if self.editable { count_duplicates(self.songs()) } else { 0 };
 
         let this: &'a Self = self;
         let mobile = crate::system::MOBILE || area.w < 560.0;
@@ -607,15 +650,41 @@ impl CollectionPage {
             None
         };
 
+        let clean_dups_btn = if this.editable && dup_count > 0 {
+            let cd_id = id("collection-clean-dups");
+            let cd_lit = hover(ui, cd_id);
+            let cd_press = bounce(ui, cd_id, 1.03, 0.95);
+            let warn = Color::hex(0xf59e0b);
+            Some(
+                row()
+                    .id(cd_id)
+                    .h(40.0)
+                    .px(14.0)
+                    .gap(7.0)
+                    .align_center()
+                    .no_shrink()
+                    .radius(11.0)
+                    .bg(warn.with_alpha(0.16 + 0.08 * cd_lit))
+                    .stroke(1.0, warn.with_alpha(0.45 + 0.15 * cd_lit))
+                    .scale(cd_press)
+                    .child(icon("sparkles", 14.0, warn))
+                    .child(text(format!("Clean duplicates ({dup_count})"), bold(13.0, warn))),
+            )
+        } else {
+            None
+        };
+
         let eyebrow = if is_downloads_page { "OFFLINE" } else if this.editable { "PLAYLIST" } else { "COLLECTION" };
         let actions_row = row()
             .gap(if mobile { 8.0 } else { 10.0 })
             .align_center()
+            .wrap()
             .margin(if mobile { 10.0 } else { 14.0 }, 0.0, 0.0, 0.0)
             .child(play_btn)
             .child(shuffle_btn)
             .child_opt(dl_btn)
             .child_opt(add_btn)
+            .child_opt(clean_dups_btn)
             .child_opt(burger_btn);
 
         let banner = if mobile {
@@ -764,6 +833,14 @@ impl CollectionPage {
             back_inline = back_inline.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
         }
 
+        let filter_bar = filter_input.map(|field| {
+            row()
+                .w_full()
+                .max_w(420.0)
+                .margin(0.0, 0.0, 14.0, 0.0)
+                .child(field)
+        });
+
         let mut scroller = col()
             .scroll_y(list_id)
             .scrollbar_clear(top.max(54.0), 24.0)
@@ -773,7 +850,8 @@ impl CollectionPage {
             .child(back_inline)
             .child(banner)
             .child_opt(add_drawer)
-            .child_if(!mobile, || header(artist_w, this.editable))
+            .child_opt(filter_bar)
+            .child_if(!mobile, || header(artist_w, this.editable && this.filter_query.trim().is_empty()))
             .child_if(!mobile, || div().w_full().h(1.0).bg(Color::WHITE.with_alpha(0.08)).margin(0.0, 0.0, 6.0, 0.0));
 
         match &this.loaded {
@@ -807,16 +885,32 @@ impl CollectionPage {
                     );
             }
             Some(Ok(collection)) => {
-                let count = collection.songs.len();
+                let q = this.filter_query.trim().to_lowercase();
+                let filtering = !q.is_empty();
+                let visible: Vec<(usize, &SongItem)> = collection
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        !filtering
+                            || s.title.to_lowercase().contains(&q)
+                            || s.artist_names().to_lowercase().contains(&q)
+                            || s.album.as_ref().is_some_and(|a| a.name.to_lowercase().contains(&q))
+                    })
+                    .collect();
+                let count = visible.len();
                 let stride = STRIDE;
                 let scroll_y = ui.scroll_offset(list_id);
                 let drawer_extra = if this.add_open { 140.0 + candidates.len() as f32 * 48.0 } else { 0.0 };
-                let head_h = top_pad + 52.0 + cover_sz + 24.0 + drawer_extra + if mobile { 84.0 } else { 37.0 };
+                let filter_extra = if has_tracks { 50.0 } else { 0.0 };
+                let head_h = top_pad + 52.0 + cover_sz + 24.0 + drawer_extra + filter_extra + if mobile { 84.0 } else { 37.0 };
                 let start = (((scroll_y - head_h) / stride).floor() as isize - 3).clamp(0, count as isize) as usize;
                 let end = (((scroll_y - head_h + area.h) / stride).ceil() as isize + 3).clamp(start as isize, count as isize) as usize;
 
                 if count == 0 {
-                    let empty_msg = if is_downloads_page {
+                    let empty_msg = if filtering {
+                        "No tracks in this playlist match your search."
+                    } else if is_downloads_page {
                         "No downloaded songs yet. Tap Download on any song or playlist to play it offline."
                     } else if this.editable {
                         "No tracks in this playlist yet. Tap + above to start adding songs."
@@ -831,7 +925,7 @@ impl CollectionPage {
                 if start > 0 {
                     scroller = scroller.child(div().h((start as f32 * stride - 2.0).max(0.0)).no_shrink());
                 }
-                for (i, song) in collection.songs[start..end].iter().enumerate().map(|(k, s)| (start + k, s)) {
+                for &(i, song) in &visible[start..end] {
                     let me = id_at("collection-row", i);
                     let more = id_at("collection-more", i);
                     if ui.clicked(me) {
@@ -937,7 +1031,7 @@ impl CollectionPage {
                             .child(more_button)
                     };
 
-                    if this.editable {
+                    if this.editable && !filtering {
                         let grip = id_at("collection-grip", i);
                         if ui.clicked(grip) && drag.dropped.is_none() {
                             action = Action::GripHint;
@@ -1045,11 +1139,13 @@ impl CollectionPage {
                 .child_if(downloaded_count > 0, || div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-edit"), "edit", "Edit details", false))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
+                .child_if(dup_count > 0, || menu_row(ui, id("col-menu-clean-dups"), "sparkles", "Clean duplicates", true))
+                .child_if(dup_count > 0, || div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-queue"), "queue", "Add to queue", false))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-pic"), "album", "Choose a picture…", using_picked))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
-                .child(menu_row(ui, id("col-menu-bd"), "sparkles", "Use default Backdrop", using_backdrop))
+                .child(menu_row(ui, id("col-menu-bd"), "sparkles", "Use Default", using_backdrop))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
                 .child(menu_row(ui, id("col-menu-pin"), "pin", if is_pinned { "Unpin" } else { "Pin to the top" }, false))
                 .child(div().h(1.0).w_full().bg(Color::WHITE.with_alpha(0.06)))
@@ -1156,4 +1252,57 @@ fn cell<'a>(words: String, width: f32) -> El<'a> {
 fn clock(seconds: i64) -> String {
     let s = seconds.max(0);
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn normalized_dup_key(song: &SongItem) -> String {
+    let title: String = song
+        .title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let artist: String = song
+        .artist_names()
+        .split([',', '&'])
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    format!("{title}|{artist}")
+}
+
+fn count_duplicates(songs: &[SongItem]) -> usize {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut dups = 0usize;
+    for s in songs {
+        let key = normalized_dup_key(s);
+        let id_new = seen_ids.insert(s.id.as_str());
+        let key_new = key.len() > 2 && seen_keys.insert(key);
+        if !id_new || (!key_new && !s.title.trim().is_empty()) {
+            dups += 1;
+        }
+    }
+    dups
+}
+
+fn deduplicate_songs(songs: &mut Vec<SongItem>) -> Vec<(SongItem, bool)> {
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut kept = Vec::with_capacity(songs.len());
+    let mut removed = Vec::new();
+    for s in songs.drain(..) {
+        let key = normalized_dup_key(&s);
+        let id_dup = !seen_ids.insert(s.id.clone());
+        let key_dup = !s.title.trim().is_empty() && !seen_keys.insert(key);
+        if id_dup || key_dup {
+            removed.push((s, id_dup));
+        } else {
+            kept.push(s);
+        }
+    }
+    *songs = kept;
+    removed
 }

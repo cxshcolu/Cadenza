@@ -73,45 +73,77 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
 
     if is_vinyl {
+        // Continuous 33 1/3 RPM rotation while playing (pauses cleanly in place when paused)
+        let dt = ui.dt().clamp(0.0, 0.05);
+        let spin_active = shell.playing() && anim;
+        let angle = {
+            let a = ui.memory::<f32>(id("fp-vinyl-angle"));
+            if spin_active {
+                *a = (*a + dt * 0.58) % std::f32::consts::TAU;
+            }
+            *a
+        };
+        if spin_active {
+            ui.keep_moving();
+        }
+
         let r_full = drawn_side * 0.5;
         scene.soft(
-            rect.translate(0.0, 12.0 + 6.0 * play_zoom),
+            rect.translate(0.0, 14.0 + 6.0 * play_zoom),
             r_full,
-            30.0 + 18.0 * play_zoom,
-            Color::BLACK.with_alpha(0.36 + 0.18 * play_zoom),
+            34.0 + 18.0 * play_zoom,
+            Color::BLACK.with_alpha(0.48 + 0.20 * play_zoom),
         );
-        // Dark matte vinyl disc + subtle concentric grooves
-        scene.fill(rect, r_full, Color::hex(0x0a0b0f));
-        scene.stroke(rect, r_full, 1.5, Color::WHITE.with_alpha(0.14));
-        for frac in [0.88_f32, 0.78, 0.68, 0.58] {
+        // Deep charcoal-black 180g vinyl platter (matching Mobile's crisp studio vinyl)
+        scene.fill(
+            rect,
+            r_full,
+            crate::gfx::Fill::Linear {
+                from: (rect.x, rect.y),
+                to: (rect.right(), rect.bottom()),
+                start: Color::hex(0x14161d),
+                end: Color::hex(0x07080b),
+            },
+        );
+        // Raised outer rim bevel
+        scene.stroke(rect, r_full, 1.5, Color::WHITE.with_alpha(0.16));
+        scene.stroke(rect.inset(2.0), (r_full - 2.0).max(1.0), 0.8, Color::BLACK.with_alpha(0.60));
+
+        // 24 ultra-fine pressed micro-grooves with realistic track-band contrast (no artificial glare dots)
+        for i in 0..24 {
+            let frac = 0.96 - (i as f32) * 0.019;
             let gs = drawn_side * frac;
             let gp = (drawn_side - gs) * 0.5;
+            let is_track_gap = i == 6 || i == 13 || i == 19;
+            let band_alpha = if is_track_gap { 0.072 } else if i % 2 == 0 { 0.030 } else { 0.015 };
             scene.stroke(
                 Rect::new(rect.x + gp, rect.y + gp, gs, gs),
                 gs * 0.5,
-                1.0,
-                Color::WHITE.with_alpha(0.055),
+                if is_track_gap { 1.0 } else { 0.65 },
+                Color::WHITE.with_alpha(band_alpha),
             );
         }
-        // Center circular album cover label
-        let lbl_s = drawn_side * 0.48;
+
+        // Deadwax inner run-out ring
+        let dw_s = drawn_side * 0.50;
+        let dw_p = (drawn_side - dw_s) * 0.5;
+        scene.fill(Rect::new(rect.x + dw_p, rect.y + dw_p, dw_s, dw_s), dw_s * 0.5, Color::hex(0x0b0c10));
+        scene.stroke(Rect::new(rect.x + dw_p, rect.y + dw_p, dw_s, dw_s), dw_s * 0.5, 0.9, Color::WHITE.with_alpha(0.08));
+
+        // Center circular album cover label spinning smoothly on the GPU (clean, no center hole)
+        let lbl_s = drawn_side * 0.44;
         let lbl_p = (drawn_side - lbl_s) * 0.5;
         let lbl_rect = Rect::new(rect.x + lbl_p, rect.y + lbl_p, lbl_s, lbl_s);
         if still.gap() > 0.001 && live_fade < 0.999 {
             scene.fill(lbl_rect, lbl_s * 0.5, SURFACE);
         }
         if live_fade < 0.999 {
-            still.draw(scene, lbl_rect, lbl_s * 0.5, 1.0);
+            still.draw_rotated(scene, lbl_rect, lbl_s * 0.5, 1.0, angle);
         }
         if let Some(cv) = live.filter(|_| live_fade > 0.001) {
-            scene.image(cv, lbl_rect, lbl_s * 0.5, live_fade);
+            scene.image_rotated(cv, lbl_rect, lbl_s * 0.5, live_fade, angle);
         }
-        // Metallic center spindle hole
-        let hole_s = (drawn_side * 0.08).max(12.0);
-        let hole_p = (drawn_side - hole_s) * 0.5;
-        let hole_rect = Rect::new(rect.x + hole_p, rect.y + hole_p, hole_s, hole_s);
-        scene.fill(hole_rect, hole_s * 0.5, Color::hex(0x0b0d12));
-        scene.stroke(hole_rect, hole_s * 0.5, 1.25, Color::WHITE.with_alpha(0.32));
+        scene.stroke(lbl_rect, lbl_s * 0.5, 1.4, Color::BLACK.with_alpha(0.55));
     } else {
         scene.soft(
             rect.translate(0.0, 12.0 + 6.0 * play_zoom),
@@ -154,7 +186,7 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, time: 
     let liked = shell.current.as_ref().is_some_and(|s| shell.liked_ids.contains(&s.id));
     let mut stack = col()
         .w_full()
-        .child(col().w_full().px(inset).child(time_row(position, duration)).child(seek_line(ui, progress, shell.playing(), time).margin(4.0, 0.0, 0.0, 0.0)));
+        .child(col().w_full().px(inset).child(time_row(position, duration)).child(seek_line(ui, progress, shell.playing(), time, super::settings_prefs::seekbar_style(&shell.settings)).margin(4.0, 0.0, 0.0, 0.0)));
     if can_video || shell.current.is_some() {
         let mut pills = row().w_full().justify_center().align_center().gap(8.0).margin(10.0, 0.0, 0.0, 0.0);
         if can_video {

@@ -117,7 +117,14 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         }
         color = mix(in.color, in.color2, t) + vec4(dither(in.p));
     } else if (kind == KIND_IMAGE || kind == KIND_COLOR_GLYPH) {
-        let uv = mix(in.uv.xy, in.uv.zw, clamp(local, vec2(0.0), vec2(1.0)));
+        var loc = clamp(local, vec2(0.0), vec2(1.0));
+        if (kind == KIND_IMAGE && in.grad.x != 0.0) {
+            let rel = loc - vec2(0.5);
+            let ca = cos(-in.grad.x);
+            let sa = sin(-in.grad.x);
+            loc = vec2(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca) + vec2(0.5);
+        }
+        let uv = mix(in.uv.xy, in.uv.zw, clamp(loc, vec2(0.0), vec2(1.0)));
         color = textureSampleLevel(tex, samp, uv, 0.0) * in.color.a;
     } else if (kind == KIND_GLYPH) {
         let uv = mix(in.uv.xy, in.uv.zw, clamp(local, vec2(0.0), vec2(1.0)));

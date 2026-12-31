@@ -473,6 +473,23 @@ impl Scene {
         self.image_uv(image, rect, [0.0, 0.0, 1.0, 1.0], radius, opacity);
     }
 
+    // draws an image rotated clockwise around its center by angle_rad (radians) on the GPU
+    pub fn image_rotated(&mut self, image: ImageId, rect: Rect, radius: f32, opacity: f32, angle_rad: f32) {
+        let s = self.scale;
+        let (clip, clip_radius) = self.clip();
+        let quad = Quad {
+            rect: rect.scaled(s).xywh(),
+            radii: [radius * s; 4],
+            color: [opacity, opacity, opacity, opacity],
+            color2: [0.0; 4],
+            grad: [angle_rad, 0.0, 0.0, 0.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clip,
+            params: [KIND_IMAGE, 0.0, clip_radius, 0.0],
+        };
+        self.push_quad(quad, QuadTex::Image(image));
+    }
+
     // draws a sub-region of an image (or flips it vertically by passing v0 > v1, for the blurred cover reflection)
     pub fn image_uv(&mut self, image: ImageId, rect: Rect, uv: [f32; 4], radius: f32, opacity: f32) {
         let s = self.scale;

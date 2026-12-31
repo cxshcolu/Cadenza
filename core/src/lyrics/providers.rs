@@ -162,48 +162,161 @@ impl LyricsHTTP {
 pub struct LyricsMatch;
 
 impl LyricsMatch {
+    pub fn has_version_tag(text: &str) -> bool {
+        let re = Regex::new(
+            r"(?i)\b(remix|acoustic|live|stripped|unplugged|sped\s*up|slowed|reverb|nightcore|version|edit|extended|pt\.?\s*\d|part\s*\d)\b",
+        )
+        .unwrap();
+        re.is_match(text)
+    }
+
     pub fn clean_title(title: &str) -> String {
-        let patterns = [
-            r"(?i)\s*\(.*?(official|video|audio|lyrics|lyric|visualizer|hd|hq|4k|remaster|remix|live|acoustic|version|edit|extended|radio|clean|explicit).*?\)",
-            r"(?i)\s*\[.*?(official|video|audio|lyrics|lyric|visualizer|hd|hq|4k|remaster|remix|live|acoustic|version|edit|extended|radio|clean|explicit).*?\]",
+        // Strip YouTube noise WITHOUT stripping meaningful version tags
+        // (Remix, Slowed, Sped Up, Acoustic, Live, Stripped, Unplugged, Edit, Version).
+        let noise_re = Regex::new(
+            r"(?i)\b(official|video|mv|m/v|audio|lyrics?|visualizer|hd|hq|4k|remaster(?:ed)?|radio|clean|explicit|feat\.?|ft\.?|featuring)\b",
+        )
+        .unwrap();
+        let paren_re = Regex::new(r"\s*([(\[])([^)\]]*)([)\]])").unwrap();
+        let mut cleaned = paren_re
+            .replace_all(title.trim(), |caps: &regex::Captures| {
+                let inner = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if Self::has_version_tag(inner) {
+                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                } else if noise_re.is_match(inner) {
+                    String::new()
+                } else {
+                    caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+                }
+            })
+            .to_string();
+
+        let tail_patterns = [
             r"\s*【.*?】",
             r"\s*\|.*$",
-            r"(?i)\s*-\s*(official|video|audio|lyrics|lyric|visualizer).*$",
-            r"(?i)\s*\(feat\..*?\)",
-            r"(?i)\s*\(ft\..*?\)",
-            r"(?i)\s*feat\..*$",
-            r"(?i)\s*ft\..*$",
+            r"(?i)\s*-\s*(?:official(?:\s+(?:music|lyric))?\s*(?:video|audio|visualizer)?|lyric\s+video|lyrics|audio|visualizer|mv|m/v)\s*$",
+            r"(?i)\s+(?:feat\.|ft\.|featuring)\s+.*$",
         ];
-        let mut cleaned = title.trim().to_string();
-        for pat in patterns {
+        for pat in tail_patterns {
             if let Ok(re) = Regex::new(pat) {
                 cleaned = re.replace_all(&cleaned, "").to_string();
             }
         }
-        cleaned.trim().to_string()
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn strip_version_tags(title: &str) -> String {
+        let mut out = title.trim().to_string();
+        let patterns = [
+            r"(?i)\s*[(\[](?:[^)\]]*\b(?:remix|acoustic|live|stripped|unplugged|version|edit|extended|sped\s*up|slowed|reverb|nightcore|pt\.?\s*\d|part\s*\d)\b[^)\]]*)[)\]]",
+            r"(?i)\s*-\s*(?:remix|acoustic|live|stripped|unplugged|sped\s*up|slowed|reverb|nightcore|edit|version).*$",
+        ];
+        for pat in patterns {
+            if let Ok(re) = Regex::new(pat) {
+                out = re.replace_all(&out, "").to_string();
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn strip_channel_suffixes(artist: &str) -> String {
+        let mut out = artist.trim().to_string();
+        let patterns = [
+            r"(?i)\s*-\s*Topic$",
+            r"(?i)\s*VEVO$",
+            r"(?i)\s+Official\s+(?:Music|Channel|Audio|Video)$",
+            r"(?i)\s+Official$",
+            r"(?i)\s+Music$",
+        ];
+        for pat in patterns {
+            if let Ok(re) = Regex::new(pat) {
+                let stripped = re.replace(&out, "").trim().to_string();
+                if stripped.chars().count() >= 2 {
+                    out = stripped;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn split_artists(artist: &str) -> Vec<String> {
+        let stripped = Self::strip_channel_suffixes(artist);
+        let delim = Regex::new(
+            r"(?i)\s*(?:,|&|×|·|•|、|;|\band\b|\bwith\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bx\b)\s*",
+        )
+        .unwrap();
+        let parts: Vec<String> = delim
+            .split(&stripped)
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() && !stripped.is_empty() {
+            vec![stripped]
+        } else {
+            parts
+        }
     }
 
     pub fn clean_artist(artist: &str) -> String {
-        let trimmed = artist.trim();
-        let lower = trimmed.to_lowercase();
-        let separators = [
-            " & ",
-            " and ",
-            ", ",
-            " x ",
-            " feat. ",
-            " feat ",
-            " ft. ",
-            " ft ",
-            " featuring ",
-            " with ",
-        ];
-        for sep in separators {
-            if let Some(idx) = lower.find(sep) {
-                return trimmed[..idx].trim().to_string();
+        Self::split_artists(artist)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Self::strip_channel_suffixes(artist))
+    }
+
+    pub fn all_artists_normalized(artist: &str) -> Vec<String> {
+        Self::split_artists(artist)
+            .into_iter()
+            .map(|a| Self::normalize(&a))
+            .filter(|a| !a.is_empty())
+            .collect()
+    }
+
+    fn artist_tokens(raw: &str) -> Vec<String> {
+        Self::strip_channel_suffixes(raw)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.chars().count() >= 2)
+            .map(|t| t.to_string())
+            .collect()
+    }
+
+    pub fn artists_overlap(want_artist: &str, cand_artists: &[String]) -> bool {
+        let want_list = Self::all_artists_normalized(want_artist);
+        if want_list.is_empty() {
+            return true;
+        }
+        let mut cand_list: Vec<String> = Vec::new();
+        for ca in cand_artists {
+            cand_list.extend(Self::all_artists_normalized(ca));
+        }
+        if cand_list.is_empty() {
+            return false;
+        }
+        for wa in &want_list {
+            for ca in &cand_list {
+                if wa == ca {
+                    return true;
+                }
+                let min_len = wa.chars().count().min(ca.chars().count());
+                if min_len >= 4 && (wa.contains(ca.as_str()) || ca.contains(wa.as_str())) {
+                    return true;
+                }
             }
         }
-        trimmed.to_string()
+        let want_tokens: std::collections::HashSet<String> =
+            Self::artist_tokens(want_artist).into_iter().collect();
+        if want_tokens.is_empty() {
+            return false;
+        }
+        for ca in cand_artists {
+            for tok in Self::artist_tokens(ca) {
+                if want_tokens.contains(&tok) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn normalize(text: &str) -> String {
@@ -211,6 +324,13 @@ impl LyricsMatch {
         let stripped = re.replace_all(text, "");
         stripped
             .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect()
+    }
+
+    pub fn normalize_full(text: &str) -> String {
+        text.to_lowercase()
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect()
@@ -271,54 +391,138 @@ pub fn best_match<Ref: Clone>(
     artist: &str,
     duration_sec: i64,
 ) -> Option<Ref> {
-    let wanted_title = LyricsMatch::normalize(title);
-    let wanted_artist = LyricsMatch::normalize(artist);
-    if wanted_title.is_empty() {
-        return None;
+    best_match_with_strict(candidates, title, artist, duration_sec, false)
+}
+
+pub fn score_candidate(
+    cand_titles: &[String],
+    cand_artists: &[String],
+    cand_duration_sec: i64,
+    want_title: &str,
+    want_artist: &str,
+    want_duration_sec: i64,
+    require_strict_duration: bool,
+) -> i32 {
+    if want_duration_sec > 0 {
+        if cand_duration_sec > 0 {
+            if (cand_duration_sec - want_duration_sec).abs() > 14 {
+                return -100;
+            }
+        } else if require_strict_duration {
+            return -100;
+        }
+    } else if require_strict_duration {
+        return -100;
     }
+
+    let want_full = LyricsMatch::normalize_full(want_title);
+    let want_base = LyricsMatch::normalize(&LyricsMatch::strip_version_tags(want_title));
+    if want_full.is_empty() {
+        return -100;
+    }
+
+    let title_score = cand_titles
+        .iter()
+        .map(|t| {
+            let cf = LyricsMatch::normalize_full(t);
+            let cb = LyricsMatch::normalize(&LyricsMatch::strip_version_tags(t));
+            if cf.is_empty() {
+                0
+            } else if cf == want_full {
+                50
+            } else if !want_base.is_empty() && cb == want_base && want_base.chars().count() >= 2 {
+                38
+            } else if want_full.chars().count() >= 4
+                && (cf.contains(&want_full) || want_full.contains(&cf))
+            {
+                24
+            } else {
+                0
+            }
+        })
+        .max()
+        .unwrap_or(0);
+    if title_score == 0 {
+        return -100;
+    }
+
+    let artist_score = if !want_artist.trim().is_empty() {
+        if !LyricsMatch::artists_overlap(want_artist, cand_artists) {
+            return -100;
+        }
+        35
+    } else {
+        0
+    };
+
+    let wanted_is_remix = LyricsMatch::has_version_tag(want_title);
+    let cand_is_remix = cand_titles.iter().any(|t| LyricsMatch::has_version_tag(t));
+    let remix_score = if wanted_is_remix == cand_is_remix { 18 } else { -16 };
+
+    let dur_bonus = if want_duration_sec > 0 && cand_duration_sec > 0 {
+        let diff = (cand_duration_sec - want_duration_sec).abs();
+        if diff <= 3 {
+            16
+        } else if diff <= 7 {
+            10
+        } else {
+            4
+        }
+    } else {
+        0
+    };
+
+    title_score + artist_score + remix_score + dur_bonus
+}
+
+pub fn best_match_with_strict<Ref: Clone>(
+    candidates: &[TrackCandidate<Ref>],
+    title: &str,
+    artist: &str,
+    duration_sec: i64,
+    require_strict_duration: bool,
+) -> Option<Ref> {
     let mut best: Option<(Ref, i32)> = None;
     for candidate in candidates {
-        if duration_sec > 0 && (candidate.duration_sec - duration_sec).abs() > 8 {
+        let score = score_candidate(
+            &candidate.titles,
+            &candidate.artists,
+            candidate.duration_sec,
+            title,
+            artist,
+            duration_sec,
+            require_strict_duration,
+        );
+        if score < 45 {
             continue;
         }
-        let title_score = candidate
-            .titles
-            .iter()
-            .map(|t| LyricsMatch::normalize(t))
-            .filter(|n| !n.is_empty())
-            .map(|name| {
-                if name == wanted_title {
-                    2
-                } else if name.contains(&wanted_title) || wanted_title.contains(&name) {
-                    1
-                } else {
-                    0
-                }
-            })
-            .max()
-            .unwrap_or(0);
-        if title_score == 0 {
-            continue;
-        }
-        let artist_score = if !wanted_artist.is_empty()
-            && candidate
-                .artists
-                .iter()
-                .map(|a| LyricsMatch::normalize(a))
-                .any(|name| {
-                    !name.is_empty()
-                        && (wanted_artist.contains(&name) || name.contains(&wanted_artist))
-                }) {
-            2
-        } else {
-            0
-        };
-        let score = title_score + artist_score;
         if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
             best = Some((candidate.r#ref.clone(), score));
         }
     }
     best.map(|(r, _)| r)
+}
+
+fn lrc_fits_duration_strict(lrc: &str, song_dur_secs: i64) -> bool {
+    if song_dur_secs <= 30 {
+        return true;
+    }
+    let lines = parse_lrc_lines(lrc);
+    if lines.is_empty() {
+        return true;
+    }
+    let first_sec = lines.first().map(|l| l.start_ms / 1000).unwrap_or(0);
+    let last_sec = lines.last().map(|l| l.start_ms / 1000).unwrap_or(0);
+    if first_sec >= song_dur_secs {
+        return false;
+    }
+    if last_sec > song_dur_secs + 14 {
+        return false;
+    }
+    if last_sec < (song_dur_secs as f64 * 0.35).round() as i64 {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -344,16 +548,30 @@ impl TimedLine {
             out.push_str(&Self::stamp(line.start_ms));
             out.push_str(&line.text);
             out.push('\n');
-            let words: Vec<(String, i64, i64)> = line
+            let mut words: Vec<(String, i64, i64)> = line
                 .words
                 .iter()
                 .map(|(t, s, e)| {
                     let clean: String =
                         t.trim().chars().filter(|c| !":|<>".contains(*c)).collect();
-                    (clean, *s, *e)
+                    (clean, (*s).max(0), (*e).max(0))
                 })
                 .filter(|(t, _, _)| !t.is_empty())
                 .collect();
+            // Normalize overlapping or out-of-order word-sync timestamps
+            let mut prev_start = line.start_ms.max(0);
+            for i in 0..words.len() {
+                if i > 0 && words[i].1 < prev_start {
+                    words[i].1 = prev_start;
+                }
+                if i > 0 && words[i].1 > words[i - 1].1 && words[i - 1].2 > words[i].1 {
+                    words[i - 1].2 = words[i].1;
+                }
+                if words[i].2 < words[i].1 + 40 {
+                    words[i].2 = words[i].1 + 40;
+                }
+                prev_start = words[i].1;
+            }
             if !words.is_empty() {
                 let joined: String = words
                     .into_iter()
@@ -422,24 +640,17 @@ pub fn parse_lrc_lines(lrc: &str) -> Vec<TimedLine> {
         .collect()
 }
 
-// 1. BetterLyrics (Apple Music TTML)
-pub async fn better_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
-    let clean_title = LyricsMatch::clean_title(&query.title);
-    let dur_str = if query.duration > 0 {
-        Some(query.duration.to_string())
-    } else {
-        None
-    };
-    let album = query.album.as_deref().filter(|a| !a.is_empty());
+async fn better_lyrics_fetch(
+    http: &LyricsHTTP,
+    s: &str,
+    a: &str,
+    dur: Option<&str>,
+    album: Option<&str>,
+) -> Option<String> {
     let json = http
         .get_json(
             "https://lyrics-api.boidu.dev/getLyrics",
-            &[
-                ("s", Some(&clean_title)),
-                ("a", Some(&query.artist)),
-                ("d", dur_str.as_deref()),
-                ("al", album),
-            ],
+            &[("s", Some(s)), ("a", Some(a)), ("d", dur), ("al", album)],
             &[],
             15,
         )
@@ -449,44 +660,134 @@ pub async fn better_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<Str
     TTMLParser::to_lrc(&ttml)
 }
 
-// unison, better lyrics' crowdsourced api (Unison.kt), found by the youtube video first, then by name, then with just the lead artist
-pub async fn unison_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
-    const BASE: &str = "https://unison.betterlyrics.org/lyrics";
-    let duration = (query.duration > 0).then(|| query.duration.to_string());
+// 1. BetterLyrics (Apple Music TTML) — 2-pass: version-preserved title + lead artist, then base title with ±14s guard
+pub async fn better_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
+    let clean_title = LyricsMatch::clean_title(&query.title);
+    let clean_artist = LyricsMatch::clean_artist(&query.artist);
+    let base_title = LyricsMatch::strip_version_tags(&clean_title);
+    let dur_str = if query.duration > 0 {
+        Some(query.duration.to_string())
+    } else {
+        None
+    };
     let album = query.album.as_deref().filter(|a| !a.is_empty());
-    let lead = query.artist.split([',', '&']).next().unwrap_or("").split(" feat.").next().unwrap_or("").trim().to_string();
-    let mut attempts: Vec<Vec<(&str, Option<&str>)>> = Vec::new();
-    // the video id is unison's fastest index, skipped for local files whose ids aren't youtube's 11 characters
-    if is_youtube_id(&query.video_id) {
-        attempts.push(vec![("v", Some(query.video_id.as_str()))]);
+
+    // Pass 1: version-preserved cleaned title + primary artist (then full artist if different)
+    if let Some(lrc) = better_lyrics_fetch(http, &clean_title, &clean_artist, dur_str.as_deref(), album).await {
+        return Some(lrc);
     }
-    if !query.title.is_empty() && !query.artist.is_empty() {
-        attempts.push(vec![("song", Some(&query.title)), ("artist", Some(&query.artist)), ("album", album), ("duration", duration.as_deref())]);
-    }
-    // a long joined artist list or a slightly different album can miss, so the lead artist alone gets one more try
-    if !lead.is_empty() && (lead != query.artist || album.is_some()) {
-        attempts.push(vec![("song", Some(&query.title)), ("artist", Some(&lead)), ("duration", duration.as_deref())]);
-    }
-    for params in attempts {
-        let Ok(json) = http.get_json(BASE, &params, &[], 10).await else { continue };
-        if json.get("success").bool() != Some(true) {
-            continue;
+    if clean_artist != query.artist && !query.artist.is_empty() {
+        if let Some(lrc) = better_lyrics_fetch(http, &clean_title, &query.artist, dur_str.as_deref(), album).await {
+            return Some(lrc);
         }
-        let data = json.get("data");
-        let Some(lyrics) = data.get("lyrics").string().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()) else { continue };
-        // ttml keeps its word timing, singers and background vocals through the shared parser, and lrc and plain pass straight through
-        let ttml = data.get("format").str().is_some_and(|f| f.eq_ignore_ascii_case("ttml")) || lyrics.starts_with("<tt");
-        return if ttml { TTMLParser::to_lrc(&lyrics) } else { Some(lyrics) };
+    }
+    // Pass 2: base title + primary artist ONLY if duration fits strictly within ±14s
+    if !base_title.is_empty() && base_title != clean_title && query.duration > 0 {
+        if let Some(lrc) = better_lyrics_fetch(http, &base_title, &clean_artist, dur_str.as_deref(), album).await {
+            if lrc_fits_duration_strict(&lrc, query.duration) {
+                return Some(lrc);
+            }
+        }
     }
     None
 }
 
-// lrc.red finds the song by name and hands back apple-style ttml, with word timing, singers and background vocals when it has them (LrcRed.kt)
+async fn unison_fetch(http: &LyricsHTTP, params: &[(&str, Option<&str>)]) -> Option<String> {
+    const BASE: &str = "https://unison.betterlyrics.org/lyrics";
+    let json = http.get_json(BASE, params, &[], 10).await.ok()?;
+    if json.get("success").bool() != Some(true) {
+        return None;
+    }
+    let data = json.get("data");
+    let lyrics = data
+        .get("lyrics")
+        .string()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())?;
+    let ttml = data
+        .get("format")
+        .str()
+        .is_some_and(|f| f.eq_ignore_ascii_case("ttml"))
+        || lyrics.starts_with("<tt");
+    if ttml {
+        TTMLParser::to_lrc(&lyrics)
+    } else {
+        Some(lyrics)
+    }
+}
+
+// unison, better lyrics' crowdsourced api (Unison.kt), found by the youtube video first, then by name, then with just the lead artist, then 2-pass base title
+pub async fn unison_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
+    let clean_title = LyricsMatch::clean_title(&query.title);
+    let base_title = LyricsMatch::strip_version_tags(&clean_title);
+    let lead = LyricsMatch::clean_artist(&query.artist);
+    let duration = (query.duration > 0).then(|| query.duration.to_string());
+    let album = query.album.as_deref().filter(|a| !a.is_empty());
+
+    let mut pass1: Vec<Vec<(&str, Option<&str>)>> = Vec::new();
+    if is_youtube_id(&query.video_id) {
+        pass1.push(vec![("v", Some(query.video_id.as_str()))]);
+    }
+    if !clean_title.is_empty() && !lead.is_empty() {
+        pass1.push(vec![
+            ("song", Some(&clean_title)),
+            ("artist", Some(&lead)),
+            ("album", album),
+            ("duration", duration.as_deref()),
+        ]);
+    }
+    if !clean_title.is_empty() && !query.artist.is_empty() && lead != query.artist {
+        pass1.push(vec![
+            ("song", Some(&clean_title)),
+            ("artist", Some(&query.artist)),
+            ("duration", duration.as_deref()),
+        ]);
+    }
+
+    for params in pass1 {
+        if let Some(res) = unison_fetch(http, &params).await {
+            return Some(res);
+        }
+    }
+    if !base_title.is_empty() && base_title != clean_title && !lead.is_empty() && query.duration > 0 {
+        if let Some(res) = unison_fetch(
+            http,
+            &[
+                ("song", Some(&base_title)),
+                ("artist", Some(&lead)),
+                ("duration", duration.as_deref()),
+            ],
+        )
+        .await
+        {
+            if lrc_fits_duration_strict(&res, query.duration) {
+                return Some(res);
+            }
+        }
+    }
+    None
+}
+
+// lrc.red finds the song by name and hands back apple-style ttml, with 2-pass strict artist + ±14s duration verification
 pub async fn lrcred_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
     const BASE: &str = "https://lrc.red";
     let title = LyricsMatch::clean_title(&query.title);
-    // a long joined artist list can knock the song out of the results, so the title is tried alone before giving up
-    for search in [format!("{title} {}", query.artist), title.clone()] {
+    let artist = LyricsMatch::clean_artist(&query.artist);
+    let base_title = LyricsMatch::strip_version_tags(&title);
+
+    let mut passes: Vec<(String, String, bool)> = vec![
+        (format!("{title} {artist}").trim().to_string(), title.clone(), false),
+        (title.clone(), title.clone(), false),
+    ];
+    if !base_title.is_empty() && base_title != title {
+        passes.push((
+            format!("{base_title} {artist}").trim().to_string(),
+            base_title,
+            true,
+        ));
+    }
+
+    for (search, want_title, strict_dur) in passes {
         let Ok(json) = http.get_json(&format!("{BASE}/search.json"), &[("q", Some(&search))], &[], 10).await else { continue };
         let candidates: Vec<TrackCandidate<String>> = json
             .get("hits")
@@ -501,9 +802,21 @@ pub async fn lrcred_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<Str
                 })
             })
             .collect();
-        // an isrc is twelve letters and digits, anything else never goes into the url
-        let Some(isrc) = best_match(&candidates, &query.title, &query.artist, query.duration).filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric())) else { continue };
-        let response = http.client.get(format!("{BASE}/s/{isrc}.ttml")).header("User-Agent", USER_AGENT).timeout(Duration::from_secs(10)).send().await.ok()?.error_for_status().ok()?;
+        let Some(isrc) = best_match_with_strict(&candidates, &want_title, &query.artist, query.duration, strict_dur)
+            .filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric()))
+        else {
+            continue;
+        };
+        let response = http
+            .client
+            .get(format!("{BASE}/s/{isrc}.ttml"))
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
         return TTMLParser::to_lrc(&response.text().await.ok()?);
     }
     None
@@ -513,16 +826,29 @@ fn is_youtube_id(id: &str) -> bool {
     id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-// 2. YouLyPlus
+// 2. YouLyPlus — 2-pass with ±14s duration guard
 pub async fn youlyplus_lyrics(http: &Arc<LyricsHTTP>, query: &LyricsQuery) -> Option<String> {
     let servers = [
         "https://lyricsplus.binimum.org",
         "https://lyricsplus.prjktla.my.id",
     ];
+    let clean_title = LyricsMatch::clean_title(&query.title);
+    let clean_artist = LyricsMatch::clean_artist(&query.artist);
+    let base_title = LyricsMatch::strip_version_tags(&clean_title);
+
     for server in servers {
-        if let Some(res) = youlyplus_fetch(http, server, query).await {
+        if let Some(res) = youlyplus_fetch(http, server, query, &clean_title, &clean_artist).await {
             if !res.is_empty() {
                 return Some(res);
+            }
+        }
+    }
+    if !base_title.is_empty() && base_title != clean_title && query.duration > 0 {
+        for server in servers {
+            if let Some(res) = youlyplus_fetch(http, server, query, &base_title, &clean_artist).await {
+                if !res.is_empty() && lrc_fits_duration_strict(&res, query.duration) {
+                    return Some(res);
+                }
             }
         }
     }
@@ -533,16 +859,21 @@ async fn youlyplus_fetch(
     http: &LyricsHTTP,
     server: &str,
     query: &LyricsQuery,
+    title: &str,
+    artist: &str,
 ) -> Option<String> {
-    let clean_title = LyricsMatch::clean_title(&query.title);
-    let dur_str = query.duration.to_string();
+    let dur_str = if query.duration > 0 {
+        Some(query.duration.to_string())
+    } else {
+        None
+    };
     let json = http
         .get_json(
             &format!("{}/v2/lyrics/get", server),
             &[
-                ("title", Some(&clean_title)),
-                ("artist", Some(&query.artist)),
-                ("duration", Some(&dur_str)),
+                ("title", Some(title)),
+                ("artist", Some(artist)),
+                ("duration", dur_str.as_deref()),
                 ("album", query.album.as_deref()),
                 ("id", Some(&query.video_id)),
             ],
@@ -614,8 +945,14 @@ fn youlyplus_convert(items: &[Json]) -> Option<String> {
                 .take(texts.len().saturating_sub(1))
                 .any(|t| t.chars().next_back().map(|c| c.is_whitespace()).unwrap_or(false));
             let mut line = format!("{}{}", line_stamp, marker);
+            let mut prev_ms = item.get("time").int().unwrap_or(0).max(0);
             for (idx, syl) in syllables.iter().enumerate() {
-                line.push_str(&fmt(syl.get("time").int().unwrap_or(0), true));
+                let mut ms = syl.get("time").int().unwrap_or(prev_ms).max(0);
+                if ms < prev_ms {
+                    ms = prev_ms;
+                }
+                prev_ms = ms;
+                line.push_str(&fmt(ms, true));
                 line.push_str(&texts[idx]);
                 if !spaced_by_api
                     && idx + 1 < syllables.len()
@@ -677,40 +1014,61 @@ pub async fn simpmusic_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<
     None
 }
 
-// 4. LrcLib
+// 4. LrcLib — 2-pass strict artist + title + ±14s duration + remix verification (matches Mobile)
 pub async fn lrclib_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
-    #[derive(Clone)]
-    struct Track {
-        track_name: String,
-        artist_name: String,
-        duration: f64,
-        synced: Option<String>,
-        plain: Option<String>,
-    }
-
     let clean_title = LyricsMatch::clean_title(&query.title);
     let clean_artist = LyricsMatch::clean_artist(&query.artist);
-    let q_both = format!("{} {}", clean_artist, clean_title);
+    let base_title = LyricsMatch::strip_version_tags(&clean_title);
 
-    let attempts: Vec<Vec<(&str, Option<&str>)>> = vec![
-        vec![
-            ("track_name", Some(&clean_title)),
-            ("artist_name", Some(&clean_artist)),
-            ("album_name", query.album.as_deref()),
-        ],
-        vec![("track_name", Some(&clean_title))],
-        vec![("q", Some(&q_both))],
-        vec![("q", Some(&clean_title))],
-    ];
+    // Direct /api/get first with strict artist + ±14s duration guard
+    let dur_str = (query.duration > 0).then(|| query.duration.to_string());
+    if let Ok(obj) = http
+        .get_json(
+            "https://lrclib.net/api/get",
+            &[
+                ("track_name", Some(&clean_title)),
+                ("artist_name", Some(&clean_artist)),
+                ("album_name", query.album.as_deref().filter(|a| !a.is_empty())),
+                ("duration", dur_str.as_deref()),
+            ],
+            &[],
+            10,
+        )
+        .await
+    {
+        let cand_artist = obj.get("artistName").string().unwrap_or_default();
+        let cand_dur = obj.get("duration").double().unwrap_or(0.0).round() as i64;
+        let artist_ok = cand_artist.is_empty()
+            || LyricsMatch::artists_overlap(&query.artist, &[cand_artist]);
+        let dur_ok = query.duration <= 0
+            || cand_dur <= 0
+            || (cand_dur - query.duration).abs() <= 14;
+        if artist_ok && dur_ok {
+            if let Some(s) = obj.get("syncedLyrics").string().filter(|s| !s.trim().is_empty()) {
+                return Some(s);
+            }
+            if let Some(p) = obj.get("plainLyrics").string().filter(|s| !s.trim().is_empty()) {
+                return Some(p);
+            }
+        }
+    }
 
-    let mut tracks: Vec<Track> = Vec::new();
-    for params in attempts {
+    // 2-pass search with strict artist + title + ±14s duration + remix parity scoring
+    let q_pass1 = format!("{clean_title} {clean_artist}").trim().to_string();
+    let mut passes: Vec<(String, String, bool)> = vec![(q_pass1, clean_title.clone(), false)];
+    if !base_title.is_empty() && base_title != clean_title {
+        let q_pass2 = format!("{base_title} {clean_artist}").trim().to_string();
+        passes.push((q_pass2, base_title, true));
+    }
+
+    for (q, want_title, strict_dur) in passes {
         let Ok(json) = http
-            .get_json("https://lrclib.net/api/search", &params, &[], 10)
+            .get_json("https://lrclib.net/api/search", &[("q", Some(&q))], &[], 10)
             .await
         else {
             continue;
         };
+        let mut best: Option<(String, i32)> = None;
         for item in json.array() {
             let synced = item
                 .get("syncedLyrics")
@@ -720,94 +1078,99 @@ pub async fn lrclib_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<Str
                 .get("plainLyrics")
                 .string()
                 .filter(|s| !s.trim().is_empty());
-            if synced.is_some() || plain.is_some() {
-                tracks.push(Track {
-                    track_name: item.get("trackName").string().unwrap_or_default(),
-                    artist_name: item.get("artistName").string().unwrap_or_default(),
-                    duration: item.get("duration").double().unwrap_or(0.0),
-                    synced,
-                    plain,
-                });
+            if synced.is_none() && plain.is_none() {
+                continue;
+            }
+            let cand_title = item
+                .get("trackName")
+                .string()
+                .or_else(|| item.get("name").string())
+                .unwrap_or_default();
+            let cand_artist = item.get("artistName").string().unwrap_or_default();
+            let cand_dur = item.get("duration").double().unwrap_or(0.0).round() as i64;
+            let mut score = score_candidate(
+                &[cand_title],
+                &[cand_artist],
+                cand_dur,
+                &want_title,
+                &query.artist,
+                query.duration,
+                strict_dur,
+            );
+            if score < 45 {
+                continue;
+            }
+            if synced.is_some() {
+                score += 25;
+            }
+            if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+                if let Some(body) = synced.or(plain) {
+                    best = Some((body, score));
+                }
             }
         }
-        if !tracks.is_empty() {
+        if let Some((lyrics, _)) = best {
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
+// 5. Deezer — 2-pass strict artist + ±14s duration matching
+pub async fn deezer_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
+    let clean_title = LyricsMatch::clean_title(&query.title);
+    let clean_artist = LyricsMatch::clean_artist(&query.artist);
+    let base_title = LyricsMatch::strip_version_tags(&clean_title);
+
+    let mut passes: Vec<(String, String, bool)> = vec![(
+        format!("{clean_title} {clean_artist}").trim().to_string(),
+        clean_title.clone(),
+        false,
+    )];
+    if !base_title.is_empty() && base_title != clean_title {
+        passes.push((
+            format!("{base_title} {clean_artist}").trim().to_string(),
+            base_title,
+            true,
+        ));
+    }
+
+    let mut track_id: Option<i64> = None;
+    for (q, want_title, strict_dur) in passes {
+        let Ok(search) = http
+            .get_json(
+                "https://api.deezer.com/search",
+                &[("q", Some(&q)), ("limit", Some("10"))],
+                &[],
+                10,
+            )
+            .await
+        else {
+            continue;
+        };
+        let candidates: Vec<TrackCandidate<i64>> = search
+            .get("data")
+            .array()
+            .into_iter()
+            .filter_map(|track| {
+                let id = track.get("id").int()?;
+                Some(TrackCandidate {
+                    titles: vec![
+                        track.get("title").string().unwrap_or_default(),
+                        track.get("title_short").string().unwrap_or_default(),
+                    ],
+                    artists: vec![track.get("artist").get("name").string().unwrap_or_default()],
+                    duration_sec: track.get("duration").int().unwrap_or(0),
+                    r#ref: id,
+                })
+            })
+            .collect();
+        if let Some(id) = best_match_with_strict(&candidates, &want_title, &query.artist, query.duration, strict_dur) {
+            track_id = Some(id);
             break;
         }
     }
-    if tracks.is_empty() {
-        return None;
-    }
-
-    let pick = if query.duration <= 0 {
-        let score = |t: &Track| -> f64 {
-            (LyricsMatch::similarity(&clean_title, &t.track_name)
-                + LyricsMatch::similarity(&clean_artist, &t.artist_name))
-                / 2.0
-                + if t.synced.is_some() { 0.1 } else { 0.0 }
-        };
-        tracks
-            .into_iter()
-            .max_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
-            .filter(|t| score(t) > 0.6)
-    } else {
-        let close = |t: &Track| ((t.duration as i64) - query.duration).abs() <= 5;
-        tracks
-            .iter()
-            .filter(|t| t.synced.is_some() && close(t))
-            .min_by(|a, b| {
-                (a.duration - query.duration as f64)
-                    .abs()
-                    .partial_cmp(&(b.duration - query.duration as f64).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .cloned()
-            .or_else(|| {
-                tracks
-                    .into_iter()
-                    .filter(|t| close(t))
-                    .min_by(|a, b| {
-                        (a.duration - query.duration as f64)
-                            .abs()
-                            .partial_cmp(&(b.duration - query.duration as f64).abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            })
-    };
-
-    pick.and_then(|p| p.synced.or(p.plain))
-}
-
-// 5. Deezer
-pub async fn deezer_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
-    let clean_title = LyricsMatch::clean_title(&query.title);
-    let q = format!("{} {}", clean_title, query.first_artist);
-    let search = http
-        .get_json(
-            "https://api.deezer.com/search",
-            &[("q", Some(&q)), ("limit", Some("10"))],
-            &[],
-            10,
-        )
-        .await
-        .ok()?;
-    let candidates: Vec<TrackCandidate<i64>> = search
-        .get("data")
-        .array()
-        .into_iter()
-        .filter_map(|track| {
-            let id = track.get("id").int()?;
-            Some(TrackCandidate {
-                titles: vec![
-                    track.get("title").string().unwrap_or_default(),
-                    track.get("title_short").string().unwrap_or_default(),
-                ],
-                artists: vec![track.get("artist").get("name").string().unwrap_or_default()],
-                duration_sec: track.get("duration").int().unwrap_or(0),
-                r#ref: id,
-            })
-        })
-        .collect();
-    let track_id = best_match(&candidates, &clean_title, &query.artist, query.duration)?;
+    let track_id = track_id?;
     let graphql = format!(
         "query {{ track(trackId: \"{}\") {{ lyrics {{ text synchronizedLines {{ milliseconds line }} synchronizedWordByWordLines {{ start words {{ start end word }} }} }} }} }}",
         track_id
@@ -904,7 +1267,8 @@ fn join_deezer_words(words: &[(String, i64, i64)]) -> String {
 // 6. NetEase
 pub async fn netease_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
     let clean_title = LyricsMatch::clean_title(&query.title);
-    let s = format!("{} {}", clean_title, query.first_artist);
+    let clean_artist = LyricsMatch::clean_artist(&query.artist);
+    let s = format!("{} {}", clean_title, clean_artist);
     let search = http
         .get_json(
             "https://music.163.com/api/search/get",
@@ -1009,7 +1373,8 @@ fn parse_yrc(yrc: &str) -> Vec<TimedLine> {
 // 7. QQMusic
 pub async fn qqmusic_lyrics(http: &LyricsHTTP, query: &LyricsQuery) -> Option<String> {
     let clean_title = LyricsMatch::clean_title(&query.title);
-    let q = format!("{} {}", clean_title, query.first_artist);
+    let clean_artist = LyricsMatch::clean_artist(&query.artist);
+    let q = format!("{} {}", clean_title, clean_artist);
     let search = http
         .post_json(
             "https://u.y.qq.com/cgi-bin/musicu.fcg",

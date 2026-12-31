@@ -75,7 +75,10 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
     for (i, entry) in rail_playlists(shell).into_iter().enumerate() {
         let me = id_at("rail-playlist", i);
         if ui.clicked(me) {
-            to_open = Some(Opened { id: CollectionId::Playlist(entry.id.clone()), title: entry.name.clone(), cover: entry.art.clone() });
+            to_open = Some((
+                Opened { id: CollectionId::Playlist(entry.id.clone()), title: entry.name.clone(), cover: entry.art.clone() },
+                ui.rect(me),
+            ));
         }
         if ui.context_clicked(me) {
             super::sheet::open_item(shell, crate::pages::library::playlist_item(&entry.id, &entry.name), me, None);
@@ -84,8 +87,8 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
         playlists = playlists.child(playlist_button(ui, me, &entry, art, showing.as_deref() == Some(entry.id.as_str())));
     }
     let playlists = playlists.child(new_button(ui));
-    if let Some(opened) = to_open {
-        shell.open(opened, None);
+    if let Some((opened, from_rect)) = to_open {
+        shell.open(opened, from_rect);
     }
 
     let dc_srv = id("rail-discord");

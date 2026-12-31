@@ -28,6 +28,7 @@ pub enum ArtistAction {
     Retry,
     Play(Vec<SongItem>, bool),
     Radio,
+    ToggleFollow,
     Open(YTItem),
 }
 
@@ -83,7 +84,7 @@ impl ArtistView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, area: Rect, top: f32, live: Option<ImageId>, live_fade: f32) -> (El<'a>, ArtistAction) {
+    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, area: Rect, top: f32, live: Option<ImageId>, live_fade: f32, following: bool) -> (El<'a>, ArtistAction) {
         let mut action = ArtistAction::None;
         if ui.clicked(id("artist-back")) {
             action = ArtistAction::Back;
@@ -93,6 +94,9 @@ impl ArtistView {
         }
         if ui.clicked(id("artist-play")) {
             action = ArtistAction::Play(self.songs(), false);
+        }
+        if ui.clicked(id("artist-follow")) {
+            action = ArtistAction::ToggleFollow;
         }
         if ui.clicked(id("artist-shuffle")) {
             action = ArtistAction::Play(self.songs(), true);
@@ -146,6 +150,7 @@ impl ArtistView {
             .gap(12.0)
             .align_center()
             .child(pill(ui, "artist-play", "play", "Play"))
+            .child(follow_pill(ui, "artist-follow", following))
             .child(round(ui, "artist-shuffle", "shuffle"))
             .child(round(ui, "artist-radio", "radio"));
         let logo_fade = ui.flag(sub(id("artist-logo-fade"), id(&self.id)), logo.is_some(), 0.35);
@@ -327,6 +332,43 @@ fn pill<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str, label: &'static 
         .scale(press)
         .child(icon(glyph, 15.0, BG))
         .child(text(label, bold(15.0, BG)))
+}
+
+fn follow_pill<'a>(ui: &mut Ui, me: &'static str, following: bool) -> El<'a> {
+    let me = id(me);
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.04, 0.95);
+    let acc = crate::theme::accent();
+    let liquid = crate::theme::is_liquid_glass();
+    let mut btn = row()
+        .id(me)
+        .h(46.0)
+        .px(20.0)
+        .gap(7.0)
+        .radius(23.0)
+        .center()
+        .scale(press);
+    if following {
+        btn = btn
+            .bg(acc.with_alpha(0.22 + 0.08 * lit))
+            .stroke(1.2, acc.with_alpha(0.75 + 0.15 * lit))
+            .child(icon("check", 15.0, acc))
+            .child(text("Following", bold(14.5, TEXT)));
+    } else {
+        btn = btn
+            .bg(if liquid {
+                Color::WHITE.with_alpha(0.14 + 0.10 * lit)
+            } else {
+                SURFACE.lerp(Color::WHITE, 0.08 + 0.08 * lit)
+            })
+            .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.14) })
+            .child(icon("plus", 15.0, TEXT))
+            .child(text("Follow", bold(14.5, TEXT)));
+    }
+    if liquid && !following {
+        btn = btn.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat()).clip();
+    }
+    btn
 }
 
 fn round<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str) -> El<'a> {

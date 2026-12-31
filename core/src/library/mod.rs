@@ -159,7 +159,7 @@ pub struct TopArtistEntry {
     pub plays: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MonthRecap {
     pub month_label: String,
@@ -400,6 +400,22 @@ pub struct LibrarySnapshot {
     pub forgotten_favorites: Vec<SongItem>,
     pub gacha_pool: Vec<SongItem>,
     pub recap: MonthRecap,
+    #[serde(default)]
+    pub all_time_recap: MonthRecap,
+    #[serde(default)]
+    pub monthly_recaps: Vec<MonthRecap>,
+    #[serde(default)]
+    pub current_streak_days: usize,
+    #[serde(default)]
+    pub longest_streak_days: usize,
+    #[serde(default)]
+    pub night_owl_plays: usize,
+    #[serde(default)]
+    pub early_bird_plays: usize,
+    #[serde(default)]
+    pub most_played_songs: Vec<SongItem>,
+    #[serde(default)]
+    pub recently_added_songs: Vec<SongItem>,
     pub device_playlists: Vec<PlaylistSummary>,
     #[serde(default)]
     pub lyrics_offsets: HashMap<String, i32>,
@@ -1283,13 +1299,9 @@ impl Library {
             }
         }
 
-        // the month recap
+        // the month recap, all-time recap, previous months, streaks & time-of-day badge stats
         let local_now = Local::now();
-        let start_of_month = Local
-            .with_ymd_and_hms(local_now.year(), local_now.month(), 1, 0, 0, 0)
-            .single()
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0);
+        let cur_ym = (local_now.year(), local_now.month());
         let month_names = [
             "JANUARY",
             "FEBRUARY",
@@ -1304,66 +1316,76 @@ impl Library {
             "NOVEMBER",
             "DECEMBER",
         ];
-        let month_idx = (local_now.month0() as usize).min(11);
-        let month_label = format!("{} {}", month_names[month_idx], local_now.year());
+        let format_month = |year: i32, month: u32| -> String {
+            let idx = (month.saturating_sub(1) as usize).min(11);
+            format!("{} {}", month_names[idx], year)
+        };
+        let month_label = format_month(cur_ym.0, cur_ym.1);
 
-        let mut month_counts: HashMap<String, usize> = HashMap::new();
-        let mut total_plays = 0usize;
-        // what was really heard where some device said, the song's length where nobody did
-        let mut total_ms = 0i64;
+        let mut events_by_ym: HashMap<(i32, u32), Vec<&PlayEvent>> = HashMap::new();
+        let mut active_days: Vec<chrono::NaiveDate> = Vec::new();
+        let mut night_owl_plays = 0usize;
+        let mut early_bird_plays = 0usize;
+        let all_events: Vec<&PlayEvent> = store.events.iter().collect();
+
         for ev in &store.events {
-            if ev.played_at >= start_of_month {
-                *month_counts.entry(ev.song_id.clone()).or_insert(0) += 1;
-                total_plays += 1;
-                total_ms += if ev.play_time > 0 {
-                    ev.play_time
-                } else {
-                    store.songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
-                };
-            }
-        }
-
-        let mut top_songs: Vec<TopSongEntry> = month_counts
-            .iter()
-            .filter_map(|(id, &plays)| {
-                store.songs.get(id).map(|s| TopSongEntry {
-                    song: s.item.clone(),
-                    plays,
-                })
-            })
-            .collect();
-        top_songs.sort_by(|a, b| b.plays.cmp(&a.plays));
-
-        let mut artist_plays: HashMap<String, (Option<String>, usize)> = HashMap::new();
-        for (id, &plays) in &month_counts {
-            if let Some(s) = store.songs.get(id) {
-                for artist in s.item.artists.iter().take(2) {
-                    let entry = artist_plays
-                        .entry(artist.name.clone())
-                        .or_insert((artist.id.clone(), 0));
-                    if entry.0.is_none() && artist.id.is_some() {
-                        entry.0 = artist.id.clone();
-                    }
-                    entry.1 += plays;
+            if let Some(dt) = Local.timestamp_millis_opt(ev.played_at).single() {
+                events_by_ym.entry((dt.year(), dt.month())).or_default().push(ev);
+                active_days.push(dt.date_naive());
+                let h = chrono::Timelike::hour(&dt);
+                if h < 5 || h >= 23 {
+                    night_owl_plays += 1;
+                } else if (5..9).contains(&h) {
+                    early_bird_plays += 1;
                 }
             }
         }
 
-        let mut top_artists: Vec<TopArtistEntry> = artist_plays
-            .into_iter()
-            .map(|(name, (id, plays))| TopArtistEntry { name, id, plays })
-            .collect();
-        top_artists.sort_by(|a, b| b.plays.cmp(&a.plays));
-        top_songs.truncate(20);
-        top_artists.truncate(10);
+        // Listening streak calculation (consecutive local calendar days with >= 1 play)
+        active_days.sort();
+        active_days.dedup();
+        let (current_streak_days, longest_streak_days) = compute_streaks(&active_days, local_now.date_naive());
 
-        let recap = MonthRecap {
-            month_label,
-            plays: total_plays,
-            minutes: (total_ms / 60_000) as usize,
-            top_songs,
-            top_artists,
-        };
+        let cur_events = events_by_ym.get(&cur_ym).map(Vec::as_slice).unwrap_or(&[]);
+        let recap = build_recap(month_label, cur_events, &store.songs);
+        let all_time_recap = build_recap("ALL TIME".to_string(), &all_events, &store.songs);
+
+        let mut ym_keys: Vec<(i32, u32)> = events_by_ym
+            .keys()
+            .copied()
+            .filter(|&ym| ym != cur_ym)
+            .collect();
+        ym_keys.sort_by(|a, b| b.cmp(a));
+        ym_keys.truncate(12);
+        let monthly_recaps: Vec<MonthRecap> = ym_keys
+            .into_iter()
+            .filter_map(|ym| {
+                let evs = events_by_ym.get(&ym)?;
+                if evs.is_empty() {
+                    return None;
+                }
+                Some(build_recap(format_month(ym.0, ym.1), evs, &store.songs))
+            })
+            .collect();
+
+        // Smart Auto-Playlists: Most Played (by play_count desc) & Recently Added (by liked_at desc)
+        let mut most_played_entries: Vec<&LibrarySong> = store
+            .songs
+            .values()
+            .filter(|s| s.play_count > 0)
+            .collect();
+        most_played_entries.sort_by(|a, b| {
+            b.play_count
+                .cmp(&a.play_count)
+                .then_with(|| b.last_played_at.cmp(&a.last_played_at))
+        });
+        let most_played_songs: Vec<SongItem> = most_played_entries
+            .into_iter()
+            .take(50)
+            .map(|s| s.item.clone())
+            .collect();
+
+        let recently_added_songs: Vec<SongItem> = liked_songs.iter().take(50).cloned().collect();
 
         LibrarySnapshot {
             liked_ids,
@@ -1374,6 +1396,14 @@ impl Library {
             forgotten_favorites,
             gacha_pool,
             recap,
+            all_time_recap,
+            monthly_recaps,
+            current_streak_days,
+            longest_streak_days,
+            night_owl_plays,
+            early_bird_plays,
+            most_played_songs,
+            recently_added_songs,
             device_playlists,
             lyrics_offsets: store.lyrics_offsets.clone(),
         }
@@ -1425,6 +1455,143 @@ impl Library {
 const DAY_MS: i64 = 86_400_000;
 const MAX_EVENTS: usize = 50_000;
 const MAX_SYNC_COVER_BYTES: usize = 512 * 1024;
+
+/// Splits collaboration artist strings on `,`, `&`, `feat.`, `ft.`, and `featuring`
+/// so collaborative tracks credit each individual artist accurately.
+pub fn split_collab_artists(raw: &str) -> Vec<String> {
+    let mut normalized = raw.replace(['(', ')', '[', ']'], " ");
+    for marker in [" feat. ", " ft. ", " featuring ", " feat ", " ft "] {
+        let lower = normalized.to_lowercase();
+        if lower.contains(marker) {
+            let mut out = String::with_capacity(normalized.len());
+            let mut rest = normalized.as_str();
+            while let Some(pos) = rest.to_lowercase().find(marker) {
+                out.push_str(&rest[..pos]);
+                out.push(',');
+                rest = &rest[pos + marker.len()..];
+            }
+            out.push_str(rest);
+            normalized = out;
+        }
+    }
+    let mut parts = Vec::new();
+    for seg in normalized.split([',', '&']) {
+        let trimmed = seg.trim().trim_matches(|c: char| c == '.' || c == '-' || c == '•');
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p: &String| p.eq_ignore_ascii_case(trimmed)) {
+            parts.push(trimmed.to_string());
+        }
+    }
+    if parts.is_empty() {
+        let fallback = raw.trim();
+        if !fallback.is_empty() {
+            parts.push(fallback.to_string());
+        }
+    }
+    parts
+}
+
+fn build_recap(month_label: String, events: &[&PlayEvent], songs: &HashMap<String, LibrarySong>) -> MonthRecap {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut total_plays = 0usize;
+    let mut total_ms = 0i64;
+    for ev in events {
+        *counts.entry(ev.song_id.clone()).or_insert(0) += 1;
+        total_plays += 1;
+        total_ms += if ev.play_time > 0 {
+            ev.play_time
+        } else {
+            songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
+        };
+    }
+
+    let mut top_songs: Vec<TopSongEntry> = counts
+        .iter()
+        .filter_map(|(id, &plays)| {
+            songs.get(id).map(|s| TopSongEntry {
+                song: s.item.clone(),
+                plays,
+            })
+        })
+        .collect();
+    top_songs.sort_by(|a, b| b.plays.cmp(&a.plays));
+
+    // Per-artist collaboration splitting: credit each individual artist on collabs without double-counting within one track
+    let mut artist_plays: HashMap<String, (String, Option<String>, usize)> = HashMap::new();
+    for (id, &plays) in &counts {
+        if let Some(s) = songs.get(id) {
+            let mut credited_in_track: HashSet<String> = HashSet::new();
+            for artist in &s.item.artists {
+                let split = split_collab_artists(&artist.name);
+                let single_original = split.len() == 1;
+                for name in split {
+                    let key = name.to_lowercase();
+                    if !credited_in_track.insert(key.clone()) {
+                        continue;
+                    }
+                    let artist_id = if single_original { artist.id.clone() } else { None };
+                    let entry = artist_plays
+                        .entry(key)
+                        .or_insert_with(|| (name, artist_id.clone(), 0));
+                    if entry.1.is_none() && artist_id.is_some() {
+                        entry.1 = artist_id;
+                    }
+                    entry.2 += plays;
+                }
+            }
+        }
+    }
+
+    let mut top_artists: Vec<TopArtistEntry> = artist_plays
+        .into_values()
+        .map(|(name, id, plays)| TopArtistEntry { name, id, plays })
+        .collect();
+    top_artists.sort_by(|a, b| b.plays.cmp(&a.plays));
+    top_songs.truncate(20);
+    top_artists.truncate(10);
+
+    MonthRecap {
+        month_label,
+        plays: total_plays,
+        minutes: (total_ms / 60_000) as usize,
+        top_songs,
+        top_artists,
+    }
+}
+
+fn compute_streaks(sorted_unique_days: &[chrono::NaiveDate], today: chrono::NaiveDate) -> (usize, usize) {
+    if sorted_unique_days.is_empty() {
+        return (0, 0);
+    }
+    let mut longest = 1usize;
+    let mut run = 1usize;
+    for w in sorted_unique_days.windows(2) {
+        if w[1].signed_duration_since(w[0]).num_days() == 1 {
+            run += 1;
+            if run > longest {
+                longest = run;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    let last = *sorted_unique_days.last().unwrap();
+    let gap = today.signed_duration_since(last).num_days();
+    let current = if (0..=1).contains(&gap) {
+        let mut cur = 1usize;
+        for w in sorted_unique_days.windows(2).rev() {
+            if w[1].signed_duration_since(w[0]).num_days() == 1 {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        cur
+    } else {
+        0
+    };
+    (current, longest)
+}
 
 // encodes a local playlist cover file as a data URI for portable sync and backups
 pub fn cover_as_data_uri(cover: &str) -> Option<String> {

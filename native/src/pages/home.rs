@@ -19,6 +19,70 @@ use std::rc::Rc;
 // the top bar's height, deep enough for the pill and sharp where it meets the page
 const TOP_BAR: f32 = 112.0;
 
+const HOME_MOODS: [&str; 6] = ["All", "Chill", "Workout", "Late Night", "Focus", "Hype"];
+
+fn mood_keywords(mood: usize) -> &'static [&'static str] {
+    match mood {
+        1 => &["chill", "lofi", "lo-fi", "relax", "acoustic", "ambient", "indie", "soul", "r&b", "smooth", "soft", "unwind", "mellow", "calm", "jazz", "easy", "slow"],
+        2 => &["workout", "gym", "energy", "energetic", "pump", "cardio", "run", "power", "beast", "training", "fitness", "rock", "metal", "hip-hop", "rap", "trap", "edm", "electronic", "fast", "upbeat"],
+        3 => &["night", "midnight", "late", "after hours", "dark", "moon", "dream", "drive", "sad", "moody", "slow", "r&b", "synth", "nocturne", "sleep", "2am", "3am", "vibe"],
+        4 => &["focus", "study", "work", "instrumental", "piano", "classical", "ambient", "lofi", "lo-fi", "coding", "deep", "concentration", "beats", "minimal", "soundtrack", "score"],
+        5 => &["hype", "party", "club", "turn up", "banger", "dance", "pop", "rap", "hip hop", "trap", "festival", "edm", "lit", "fire", "hits", "trending", "hot", "chart"],
+        _ => &[],
+    }
+}
+
+fn text_matches_mood(text: &str, kws: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    kws.iter().any(|k| lower.contains(k))
+}
+
+fn item_matches_mood(item: &YTItem, kws: &[&str]) -> bool {
+    match item {
+        YTItem::Song(s) => {
+            text_matches_mood(&s.title, kws)
+                || text_matches_mood(&s.artist_names(), kws)
+                || s.album.as_ref().is_some_and(|a| text_matches_mood(&a.name, kws))
+        }
+        YTItem::Album(a) => {
+            text_matches_mood(&a.title, kws)
+                || a.artists.iter().any(|ar| text_matches_mood(&ar.name, kws))
+        }
+        YTItem::Artist(a) => {
+            text_matches_mood(&a.title, kws)
+                || a.subtitle.as_deref().is_some_and(|sub| text_matches_mood(sub, kws))
+        }
+        YTItem::Playlist(p) => {
+            text_matches_mood(&p.title, kws)
+                || p.author.as_deref().is_some_and(|au| text_matches_mood(au, kws))
+        }
+    }
+}
+
+fn filter_section_by_mood(sec: &FeedSection, mood: usize) -> Option<FeedSection> {
+    if mood == 0 {
+        return Some(sec.clone());
+    }
+    let kws = mood_keywords(mood);
+    let head = format!("{} {}", sec.label.as_deref().unwrap_or(""), sec.title);
+    if text_matches_mood(&head, kws) {
+        return Some(sec.clone());
+    }
+    let items: Vec<YTItem> = sec
+        .items
+        .iter()
+        .filter(|it| item_matches_mood(it, kws))
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        let mut out = sec.clone();
+        out.items = items;
+        Some(out)
+    }
+}
+
 // the wash before any cover has loaded, Cadenza's deep studio slate with a warm amber undertone
 const RESTING_GRID: [[f32; 3]; 4] = [[0.08, 0.10, 0.14], [0.16, 0.13, 0.10], [0.06, 0.08, 0.11], [0.14, 0.11, 0.08]];
 
@@ -38,6 +102,8 @@ pub struct Home {
     // built once when the feed, library or recommendations change, never inside a frame
     rows: Vec<Row>,
     rows_built: bool,
+    active_mood: usize,
+    mood_rows: Vec<Row>,
 }
 
 // home's recommendation rows by kind as they arrive, put in the phone's order, and the video rows from the artists played most
@@ -72,6 +138,8 @@ impl Home {
             local_recs: cadenza_core::recommend::td_sa_dr::RecommendationBatch::default(),
             rows: Vec::new(),
             rows_built: false,
+            active_mood: 0,
+            mood_rows: Vec::new(),
         })
     }
 
@@ -301,10 +369,52 @@ impl Home {
         let Feed::Ready(page) = &self.feed else {
             self.rows.clear();
             self.rows_built = false;
+            self.mood_rows.clear();
             return;
         };
         self.rows = arrange_rows(&page.sections, self.library.as_ref(), &self.recommended);
         self.rows_built = true;
+        self.rebuild_mood_rows();
+    }
+
+    fn rebuild_mood_rows(&mut self) {
+        self.mood_rows.clear();
+        if self.active_mood == 0 {
+            return;
+        }
+        if self.rows_built {
+            for r in &self.rows {
+                if let Some(sec) = filter_section_by_mood(&r.section, self.active_mood) {
+                    self.mood_rows.push(Row { kind: r.kind, look: r.look, section: sec });
+                }
+            }
+        } else if let Feed::Ready(page) = &self.feed {
+            for (i, s) in page.sections.iter().enumerate() {
+                if let Some(sec) = filter_section_by_mood(s, self.active_mood) {
+                    self.mood_rows.push(Row { kind: sections::Kind::Feed(i), look: Look::Auto, section: sec });
+                }
+            }
+        }
+    }
+
+    // handles quick-filter mood chip clicks and rebuilds cached mood shelves only when the mood changes
+    pub fn update_mood(&mut self, ui: &Ui) {
+        let mut next = self.active_mood;
+        if ui.clicked(id("home-mood-reset")) {
+            next = 0;
+        }
+        for i in 0..HOME_MOODS.len() {
+            if ui.clicked(id_at("home-mood-chip", i)) {
+                next = i;
+            }
+        }
+        if next >= HOME_MOODS.len() {
+            next = 0;
+        }
+        if next != self.active_mood {
+            self.active_mood = next;
+            self.rebuild_mood_rows();
+        }
     }
 
     // the first cover on the page, which colours the wash until something's picked
@@ -378,6 +488,8 @@ impl Home {
             }
             Feed::Failed => page.pad(96.0, 0.0, foot_pad, 0.0).child(failed(ui, frame)),
             Feed::Ready(home) => {
+                let active_mood = self.active_mood;
+
                 let hero_h = self.hero.height(viewport_h);
                 let hero = self.hero.view(ui, covers, frame, viewport_h, scroll_y, current, playing, time, bands);
                 // only build shelves overlapping the viewport plus a generous overscan, replacing far ones with exact-height spacers
@@ -385,8 +497,29 @@ impl Home {
                 let vis_bot = scroll_y + viewport_h + 360.0;
                 let mut y = hero_h - 6.0;
                 let mut body = col().margin(-6.0, 0.0, 0.0, 0.0);
-                let mixes = self.daily_mixes();
+
+                // Quick-filter Mood Chips bar at the top of Home shelves
+                body = body.child(mood_chips_bar(ui, active_mood, frame));
+                y += 54.0;
+
+                let mixes: Vec<DailyMix> = if active_mood == 0 {
+                    self.daily_mixes()
+                } else {
+                    let kws = mood_keywords(active_mood);
+                    self.daily_mixes()
+                        .into_iter()
+                        .filter(|m| {
+                            text_matches_mood(&m.artists_label, kws)
+                                || m.songs.iter().any(|s| {
+                                    text_matches_mood(&s.title, kws)
+                                        || text_matches_mood(&s.artist_names(), kws)
+                                })
+                        })
+                        .collect()
+                };
+                let mut shown_shelves = 0usize;
                 if !mixes.is_empty() {
+                    shown_shelves += 1;
                     let mix_h = 286.0;
                     if y + mix_h >= vis_top && y <= vis_bot {
                         body = body.child(daily_mixes_shelf(ui, covers, &mixes, frame));
@@ -395,8 +528,20 @@ impl Home {
                     }
                     y += mix_h;
                 }
-                if self.rows_built {
+                if active_mood > 0 {
+                    for (i, row) in self.mood_rows.iter().enumerate() {
+                        shown_shelves += 1;
+                        let h = shelves::shelf_height(&row.section, row.look);
+                        if y + h >= vis_top && y <= vis_bot {
+                            body = body.child(shelves::shelf(ui, covers, &row.section, row.look, i, frame, self.library.as_ref()));
+                        } else {
+                            body = body.child(div().w_full().h(h).no_shrink());
+                        }
+                        y += h;
+                    }
+                } else if self.rows_built {
                     for (i, row) in self.rows.iter().enumerate() {
+                        shown_shelves += 1;
                         let h = shelves::shelf_height(&row.section, row.look);
                         if y + h >= vis_top && y <= vis_bot {
                             body = body.child(shelves::shelf(ui, covers, &row.section, row.look, i, frame, self.library.as_ref()));
@@ -407,6 +552,7 @@ impl Home {
                     }
                 } else {
                     for (i, s) in home.sections.iter().enumerate() {
+                        shown_shelves += 1;
                         let h = shelves::shelf_height(s, Look::Auto);
                         if y + h >= vis_top && y <= vis_bot {
                             body = body.child(shelves::shelf(ui, covers, s, Look::Auto, i, frame, self.library.as_ref()));
@@ -416,10 +562,90 @@ impl Home {
                         y += h;
                     }
                 }
+                if active_mood > 0 && shown_shelves == 0 {
+                    let reset_id = id("home-mood-reset");
+                    let lit = hover(ui, reset_id);
+                    let press = bounce(ui, reset_id, 1.03, 0.95);
+                    let acc = accent();
+                    body = body.child(
+                        col()
+                            .pad(20.0, frame.gutter, 24.0, frame.content_x)
+                            .gap(10.0)
+                            .child(text(
+                                format!("No shelves matched \"{}\" right now.", HOME_MOODS[active_mood]),
+                                bold(16.0, TEXT),
+                            ))
+                            .child(text(
+                                "Try another mood chip or switch back to All to browse everything.",
+                                font(13.0, TEXT_SECONDARY),
+                            ))
+                            .child(
+                                row()
+                                    .id(reset_id)
+                                    .self_start()
+                                    .h(34.0)
+                                    .px(16.0)
+                                    .radius(10.0)
+                                    .center()
+                                    .bg(acc.lerp(Color::WHITE, 0.10 * lit))
+                                    .scale(press)
+                                    .child(text("Show All", bold(13.0, crate::theme::BG))),
+                            ),
+                    );
+                }
                 page.child(hero).child(body)
             }
         }
     }
+}
+
+fn mood_chips_bar<'a>(ui: &mut Ui, active: usize, frame: &Frame) -> El<'a> {
+    let acc = accent();
+    let liquid = crate::theme::is_liquid_glass();
+    let mut strip = row()
+        .scroll_x(id("home-mood-strip"))
+        .w_full()
+        .gap(8.0)
+        .pad(10.0, frame.gutter, 10.0, frame.content_x);
+    for (i, label) in HOME_MOODS.iter().enumerate() {
+        let me = id_at("home-mood-chip", i);
+        let on = i == active;
+        let lit = hover(ui, me);
+        let press = bounce(ui, me, 1.02, 0.96);
+        let mut chip = row()
+            .id(me)
+            .h(34.0)
+            .px(15.0)
+            .gap(6.0)
+            .radius(11.0)
+            .center()
+            .no_shrink()
+            .bg(if on {
+                acc.with_alpha(0.22)
+            } else if liquid {
+                Color::WHITE.with_alpha(0.06 + 0.08 * lit)
+            } else {
+                SURFACE.lerp(SURFACE_ELEVATED, 0.35 + 0.65 * lit)
+            })
+            .stroke(
+                if on { 1.2 } else { 1.0 },
+                if on {
+                    acc.with_alpha(0.76)
+                } else if liquid {
+                    Color::WHITE.with_alpha(0.18 + 0.14 * lit)
+                } else {
+                    Color::WHITE.with_alpha(0.09 + 0.08 * lit)
+                },
+            )
+            .scale(press)
+            .child_if(on, || div().size(6.0, 6.0).radius(3.0).bg(acc))
+            .child(text(*label, bold(13.0, if on { TEXT } else { TEXT_SECONDARY.lerp(TEXT, lit) })));
+        if liquid && !on {
+            chip = chip.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
+        }
+        strip = strip.child(chip);
+    }
+    strip
 }
 
 const DAILY_MIX_PALETTES: [(Color, Color); 8] = [
@@ -904,7 +1130,27 @@ fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>, picked:
         lib.liked_songs.iter().chain(&lib.recent_songs).any(|s| is_seasonal_spam(&s.title))
     });
     let mut used_song_ids = std::collections::HashSet::new();
-    let mut clean_feed: Vec<FeedSection> = Vec::with_capacity(picked.picks.len() + feed.len());
+    let mut clean_feed: Vec<FeedSection> = Vec::with_capacity(picked.picks.len() + feed.len() + 2);
+    if let Some(snap) = library {
+        let repeat_items: Vec<YTItem> = snap
+            .recap
+            .top_songs
+            .iter()
+            .take(12)
+            .filter(|e| !e.song.id.is_empty() && used_song_ids.insert(e.song.id.clone()))
+            .map(|e| YTItem::Song(e.song.clone()))
+            .collect();
+        if repeat_items.len() >= 3 {
+            clean_feed.push(FeedSection {
+                label: Some("HEAVY ROTATION".into()),
+                title: "On Repeat".into(),
+                thumbnail: None,
+                items: repeat_items,
+                more_browse_id: None,
+                more_params: None,
+            });
+        }
+    }
     for sec in &picked.picks {
         if let Some(clean) = filter_and_prioritize_section(sec, allow_holiday, &mut used_song_ids) {
             clean_feed.push(clean);
@@ -913,6 +1159,27 @@ fn arrange_rows(feed: &[FeedSection], library: Option<&LibrarySnapshot>, picked:
     for sec in feed {
         if let Some(clean) = filter_and_prioritize_section(sec, allow_holiday, &mut used_song_ids) {
             clean_feed.push(clean);
+        }
+    }
+    if let Some(snap) = library {
+        let recent_ids: std::collections::HashSet<&str> =
+            snap.recent_songs.iter().take(10).map(|s| s.id.as_str()).collect();
+        let forgotten_items: Vec<YTItem> = snap
+            .liked_songs
+            .iter()
+            .filter(|s| !s.id.is_empty() && !recent_ids.contains(s.id.as_str()))
+            .take(12)
+            .map(|s| YTItem::Song(s.clone()))
+            .collect();
+        if forgotten_items.len() >= 3 {
+            clean_feed.push(FeedSection {
+                label: Some("REDISCOVER".into()),
+                title: "Forgotten Favorites".into(),
+                thumbnail: None,
+                items: forgotten_items,
+                more_browse_id: None,
+                more_params: None,
+            });
         }
     }
     let feed = &clean_feed;
@@ -993,6 +1260,14 @@ mod tests {
             forgotten_favorites: vec![song("f1")],
             gacha_pool: vec![],
             recap: MonthRecap { month_label: "NOVEMBER".into(), plays: 5, minutes: 15, top_songs: vec![TopSongEntry { song: song("m1"), plays: 5 }], top_artists: vec![] },
+            all_time_recap: MonthRecap::default(),
+            monthly_recaps: vec![],
+            current_streak_days: 0,
+            longest_streak_days: 0,
+            night_owl_plays: 0,
+            early_bird_plays: 0,
+            most_played_songs: vec![],
+            recently_added_songs: vec![],
             device_playlists: vec![],
             lyrics_offsets: std::collections::HashMap::new(),
         };

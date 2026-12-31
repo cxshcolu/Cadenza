@@ -917,7 +917,15 @@ tokio::spawn(async move {
                                     }
                                     recommend(&recommender, &library, &cfg, hide_explicit, &outgoing, &wake).await;
                                     let genres = crate::shell::settings_prefs::taste_genres(&settings);
-                                    let artists = crate::shell::settings_prefs::taste_artists(&settings);
+                                    let followed = crate::shell::settings_prefs::followed_artists(&settings);
+                                    let taste_artists = crate::shell::settings_prefs::taste_artists(&settings);
+                                    let mut artists: Vec<String> = Vec::new();
+                                    for a in followed.into_iter().chain(taste_artists.into_iter()) {
+                                        let trimmed = a.trim();
+                                        if !trimmed.is_empty() && !artists.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                                            artists.push(trimmed.to_string());
+                                        }
+                                    }
                                     if !genres.is_empty() || !artists.is_empty() {
                                         seed_taste_rows(&innertube, &genres, &artists, hide_explicit, &outgoing, &wake).await;
                                     }
@@ -1274,22 +1282,35 @@ tokio::spawn(async move {
                                     }
                                     let result = match result {
                                         Some(r) => r,
-                                        None => match start_stream(&innertube, &song_id, high_quality).await {
-                                            Ok(p) => Ok(p),
-                                            Err(yt_err) => {
-                                                let sc_on = crate::shell::settings_prefs::soundcloud_fallback_enabled(&library.get_settings().await);
-                                                if sc_on && song.source.is_none() {
-                                                    if let Some(sc) = cadenza_core::soundcloud::find_fallback_stream(&innertube.http, &song).await {
-                                                        crate::diag::log(&format!("soundcloud fallback matched for {song_id}: {} - {}", sc.artist, sc.title));
-                                                        Ok(start_soundcloud_stream(&innertube, &song_id, sc))
-                                                    } else {
-                                                        Err(yt_err)
+                                        None => {
+                                            let s_now = library.get_settings().await;
+                                            let sc_on = crate::shell::settings_prefs::soundcloud_fallback_enabled(&s_now);
+                                            let sc_fallback_song = (sc_on && song.source.is_none()).then(|| song.clone());
+                                            match start_stream(&innertube, &song_id, high_quality, sc_fallback_song).await {
+                                                Ok(p) => Ok(p),
+                                                Err(yt_err) => {
+                                                    let mut fallback: Option<Playable> = None;
+                                                    if sc_on && song.source.is_none() {
+                                                        if let Some(sc) = cadenza_core::soundcloud::find_fallback_stream(&innertube.http, &song).await {
+                                                            crate::diag::log(&format!("soundcloud fallback matched for {song_id}: {} - {}", sc.artist, sc.title));
+                                                            fallback = Some(start_soundcloud_stream(&innertube, &song_id, sc));
+                                                        }
                                                     }
-                                                } else {
-                                                    Err(yt_err)
+                                                    // Final failover: try lossless mirror when YouTube is bot-gating the IP
+                                                    if fallback.is_none() && song.source.is_none() {
+                                                        let session = active_lossless_session(&s_now);
+                                                        if let cadenza_core::lossless::LosslessOutcome::Found(flac) =
+                                                            cadenza_core::lossless::resolve_flac(&innertube.http, &song, session.as_deref(), 8, false).await
+                                                        {
+                                                            remember_lossless(&lossless_cache, &song_id, &flac);
+                                                            let dur = flac.duration_secs.or_else(|| song.duration.map(|d| d as f64));
+                                                            fallback = Some(start_lossless_stream(&innertube, &song_id, flac, dur));
+                                                        }
+                                                    }
+                                                    fallback.ok_or(yt_err)
                                                 }
                                             }
-                                        },
+                                        }
                                     };
                                     Some(Reply::Stream { song_id, result })
                                 }
@@ -4356,7 +4377,7 @@ fn start_lossless_stream(
         patched_init: None,
     };
     let buffer = StreamBuffer::new();
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), true, info, buffer.clone()));
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), true, info, buffer.clone(), None));
     let meta = StreamMeta {
         provider: "Lossless · FLAC".into(),
         codec: flac.codec,
@@ -4370,29 +4391,35 @@ fn start_lossless_stream(
 
 // a soundcloud fallback stream downloads natively and caches to the 2 GB disk cache just like youtube
 fn start_soundcloud_stream(innertube: &Arc<InnerTube>, song_id: &str, sc: cadenza_core::soundcloud::SoundCloudStream) -> Playable {
+    let mime = if sc.codec == "AAC" { "audio/mp4" } else { "audio/mpeg" };
+    let mut headers = std::collections::HashMap::new();
+    headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
+    );
     let info = StreamInfo {
         url: sc.url,
         proxy_url: String::new(),
-        headers: Default::default(),
+        headers,
         codec: sc.codec.clone(),
         sample_rate: Some(44_100),
         bitrate: Some(128_000),
         loudness_db: None,
         // non-zero marker so completed fallback tracks also persist into the on-device audio disk cache
         expires_at_unix: 1,
-        is_hls: false,
+        is_hls: sc.is_hls,
         approx_duration: sc.duration_secs,
-        format_label: "MP3 · SoundCloud".into(),
+        format_label: format!("{} · SoundCloud", sc.codec),
         content_length: None,
-        mime_type: Some("audio/mpeg".into()),
+        mime_type: Some(mime.into()),
         patched_init: None,
     };
     let buffer = StreamBuffer::new();
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone()));
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone(), None));
     let meta = StreamMeta {
         provider: "SoundCloud · Fallback".into(),
         codec: sc.codec,
-        mime: Some("audio/mpeg".into()),
+        mime: Some(mime.into()),
         sample_rate: Some(44_100),
         bitrate: Some(128_000),
         media_id: song_id.to_string(),
@@ -4422,7 +4449,7 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
         patched_init: None,
     };
     let buffer = StreamBuffer::new();
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone()));
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone(), None));
     let meta = StreamMeta { provider, codec, media_id: song_id.to_string(), ..StreamMeta::default() };
     Playable { buffer, duration: None, loudness_db: None, meta }
 }
@@ -4444,7 +4471,12 @@ fn classify_stream_error(reason: &str) -> String {
 }
 
 // asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
-async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: bool) -> Result<Playable, String> {
+async fn start_stream(
+    innertube: &Arc<InnerTube>,
+    song_id: &str,
+    high_quality: bool,
+    sc_fallback_song: Option<SongItem>,
+) -> Result<Playable, String> {
     // youtube's player answer sometimes never comes, and past this saying so beats a song that silently never starts
     let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await;
     let info = match asked {
@@ -4475,12 +4507,153 @@ async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: b
         media_id: song_id.to_string(),
         device: None,
     };
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone()));
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone(), sc_fallback_song));
     Ok(Playable { buffer, duration, loudness_db, meta })
 }
 
+fn resolve_hls_url(base: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.join(trimmed).ok())
+        .map(|u| u.to_string())
+}
+
 // the whole song a chunk at a time into the buffer the decoder reads from, a link that stops working is swapped for a fresh one and the download carries on from the same byte
-async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool, mut info: StreamInfo, buffer: Arc<StreamBuffer>) {
+async fn download_hls(innertube: Arc<InnerTube>, song_id: String, info: StreamInfo, buffer: Arc<StreamBuffer>) {
+    let http = innertube.play_http();
+    let mut playlist_url = info.url.clone();
+    let mut manifest = String::new();
+
+    // Fetch playlist (and follow master playlist -> first variant once if needed)
+    for _ in 0..2 {
+        let mut req = http.get(&playlist_url).timeout(Duration::from_secs(15));
+        for (k, v) in &info.headers {
+            req = req.header(k, v);
+        }
+        let Ok(resp) = req.send().await.and_then(|r| r.error_for_status()) else {
+            buffer.finish(false);
+            return;
+        };
+        let Ok(text) = resp.text().await else {
+            buffer.finish(false);
+            return;
+        };
+        if text.contains("#EXT-X-STREAM-INF") {
+            let mut next_is_variant = false;
+            let mut variant: Option<String> = None;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with("#EXT-X-STREAM-INF") {
+                    next_is_variant = true;
+                } else if next_is_variant && !t.is_empty() && !t.starts_with('#') {
+                    variant = resolve_hls_url(&playlist_url, t);
+                    break;
+                }
+            }
+            if let Some(v) = variant {
+                playlist_url = v;
+                continue;
+            }
+        }
+        manifest = text;
+        break;
+    }
+
+    // Collect optional fMP4 init segment (#EXT-X-MAP:URI="...") followed by all media segment URLs
+    let mut seg_urls: Vec<String> = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+            if let Some(uri_start) = rest.find("URI=\"") {
+                let after = &rest[uri_start + 5..];
+                if let Some(uri_end) = after.find('"') {
+                    if let Some(u) = resolve_hls_url(&playlist_url, &after[..uri_end]) {
+                        seg_urls.push(u);
+                    }
+                }
+            }
+        } else if !trimmed.starts_with('#') {
+            if let Some(u) = resolve_hls_url(&playlist_url, trimmed) {
+                seg_urls.push(u);
+            }
+        }
+    }
+
+    if seg_urls.is_empty() {
+        buffer.finish(false);
+        return;
+    }
+
+    let mut wrote_any = false;
+    for seg_url in seg_urls {
+        if unwanted(&buffer) {
+            buffer.finish(false);
+            return;
+        }
+        let mut sreq = http.get(&seg_url).timeout(Duration::from_secs(15));
+        for (k, v) in &info.headers {
+            sreq = sreq.header(k, v);
+        }
+        match sreq.send().await.and_then(|r| r.error_for_status()) {
+            Ok(sr) => match sr.bytes().await {
+                Ok(bytes) if !bytes.is_empty() => {
+                    buffer.push(&bytes);
+                    wrote_any = true;
+                }
+                _ => {}
+            },
+            Err(_) => {
+                if !wrote_any {
+                    buffer.finish(false);
+                    return;
+                }
+            }
+        }
+    }
+
+    buffer.finish(wrote_any);
+    if wrote_any && info.expires_at_unix > 0 {
+        if let Some(bytes) = buffer.snapshot_bytes() {
+            let cached_meta = crate::audio::disk_cache::CachedMeta {
+                codec: info.codec.clone(),
+                mime: info.mime_type.clone(),
+                sample_rate: info.sample_rate,
+                bitrate: info.bitrate,
+                loudness_db: info.loudness_db,
+                duration: info.approx_duration,
+                file_size: bytes.len() as u64,
+                song: None,
+            };
+            let sid = song_id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::audio::disk_cache::put(&sid, &bytes, &cached_meta);
+            });
+        }
+    }
+}
+
+async fn download(
+    innertube: Arc<InnerTube>,
+    song_id: String,
+    high_quality: bool,
+    mut info: StreamInfo,
+    buffer: Arc<StreamBuffer>,
+    mut sc_fallback_song: Option<SongItem>,
+) {
+    if info.is_hls {
+        download_hls(innertube, song_id, info, buffer).await;
+        return;
+    }
     let mut at = 0u64;
     let mut total: Option<u64> = None;
     let mut refreshes = 0;
@@ -4508,13 +4681,51 @@ async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool
             }
         }
         let Some(response) = fetched else {
-            // the link probably ran out, so a fresh one for the same format picks up where this stopped, and a module's link has no expiry so youtube isn't asked about it
-            if refreshes < MAX_REFRESHES && info.expires_at_unix > 0 {
+            // Only YouTube streams (non-empty proxy_url) should ask InnerTube for a fresh link
+            if refreshes < MAX_REFRESHES && !info.proxy_url.is_empty() && info.expires_at_unix > 0 {
                 refreshes += 1;
                 innertube.invalidate_stream(&song_id).await;
                 if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(&song_id, high_quality)).await {
-                    if fresh.codec == info.codec {
+                    if fresh.codec == info.codec || at == 0 {
                         info = fresh;
+                        continue;
+                    }
+                }
+            }
+            // If YouTube CDN returned 403/error before any byte was written, seamlessly fail over to SoundCloud
+            if at == 0 {
+                if let Some(song) = sc_fallback_song.take() {
+                    if let Some(sc) = cadenza_core::soundcloud::find_fallback_stream(&innertube.http, &song).await {
+                        crate::diag::log(&format!(
+                            "soundcloud mid-start fallback matched for {song_id}: {} - {}",
+                            sc.artist, sc.title
+                        ));
+                        let mime = if sc.codec == "AAC" { "audio/mp4" } else { "audio/mpeg" };
+                        let mut headers = std::collections::HashMap::new();
+                        headers.insert(
+                            "User-Agent".to_string(),
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
+                        );
+                        info = StreamInfo {
+                            url: sc.url,
+                            proxy_url: String::new(),
+                            headers,
+                            codec: sc.codec.clone(),
+                            sample_rate: Some(44_100),
+                            bitrate: Some(128_000),
+                            loudness_db: None,
+                            expires_at_unix: 1,
+                            is_hls: sc.is_hls,
+                            approx_duration: sc.duration_secs,
+                            format_label: format!("{} · SoundCloud", sc.codec),
+                            content_length: None,
+                            mime_type: Some(mime.into()),
+                            patched_init: None,
+                        };
+                        if info.is_hls {
+                            download_hls(innertube, song_id, info, buffer).await;
+                            return;
+                        }
                         continue;
                     }
                 }

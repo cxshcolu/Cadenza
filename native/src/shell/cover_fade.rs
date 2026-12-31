@@ -46,6 +46,12 @@ impl Faded {
         self.draw_uv(scene, rect, [0.0, 0.0, 1.0, 1.0], radius, opacity);
     }
 
+    pub fn draw_rotated(&self, scene: &mut Scene, rect: Rect, radius: f32, opacity: f32, angle_rad: f32) {
+        for (id, alpha) in [self.under, self.over].into_iter().flatten() {
+            scene.image_rotated(id, rect, radius, opacity * alpha, angle_rad);
+        }
+    }
+
     pub fn draw_uv(&self, scene: &mut Scene, rect: Rect, uv: [f32; 4], radius: f32, opacity: f32) {
         for (id, alpha) in [self.under, self.over].into_iter().flatten() {
             scene.image_uv(id, rect, uv, radius, opacity * alpha);

@@ -22,6 +22,9 @@ pub fn view<'a>(
     frame: &Frame,
     snap: Option<&'a LibrarySnapshot>,
     local_count: usize,
+    has_account: bool,
+    has_discord: bool,
+    uses_lossless: bool,
 ) -> (El<'a>, StatsAction) {
     let mut action = StatsAction::None;
     let acc = crate::theme::accent();
@@ -47,7 +50,75 @@ pub fn view<'a>(
         );
     };
 
-    let recap = &snap.recap;
+    // Previous Months selector pills: All Time + current month + previous months from history
+    let mut periods: Vec<(String, &cadenza_core::library::MonthRecap)> =
+        Vec::with_capacity(2 + snap.monthly_recaps.len());
+    periods.push(("All Time".to_string(), &snap.all_time_recap));
+    periods.push((
+        crate::shell::stats::format_month_pill(&snap.recap.month_label),
+        &snap.recap,
+    ));
+    for m in &snap.monthly_recaps {
+        periods.push((crate::shell::stats::format_month_pill(&m.month_label), m));
+    }
+
+    let selected_idx: usize = {
+        let mut cur = *ui.memory::<usize>(id("stats-page-period"));
+        for i in 0..periods.len() {
+            if ui.clicked(id_at("stats-page-pill", i)) {
+                cur = i;
+            }
+        }
+        if cur >= periods.len() {
+            cur = 0;
+        }
+        *ui.memory::<usize>(id("stats-page-period")) = cur;
+        cur
+    };
+
+    let mut period_strip = row()
+        .scroll_x(id("stats-page-periods"))
+        .w_full()
+        .gap(8.0)
+        .margin(0.0, 0.0, 18.0, 0.0);
+    for (i, (label, _)) in periods.iter().enumerate() {
+        let me = id_at("stats-page-pill", i);
+        let on = i == selected_idx;
+        let lit = hover(ui, me);
+        let press = bounce(ui, me, 1.02, 0.96);
+        period_strip = period_strip.child(
+            row()
+                .id(me)
+                .h(34.0)
+                .px(14.0)
+                .radius(11.0)
+                .center()
+                .no_shrink()
+                .bg(if on {
+                    acc.with_alpha(0.22)
+                } else if lg {
+                    Color::WHITE.with_alpha(0.06 + 0.06 * lit)
+                } else {
+                    SURFACE.lerp(SURFACE_ELEVATED, lit)
+                })
+                .stroke(
+                    1.0,
+                    if on {
+                        acc.with_alpha(0.75)
+                    } else {
+                        Color::WHITE.with_alpha(if lg { 0.16 } else { 0.08 })
+                    },
+                )
+                .scale(press)
+                .child(text(
+                    label.clone(),
+                    bold(12.5, if on { TEXT } else { TEXT_SECONDARY.lerp(TEXT, lit) }),
+                )),
+        );
+    }
+    page = page.child(period_strip);
+
+    let recap = periods[selected_idx].1;
     let hours = recap.minutes / 60;
     let mins = recap.minutes % 60;
     let time_val = if hours > 0 {
@@ -55,27 +126,24 @@ pub fn view<'a>(
     } else {
         format!("{mins}m")
     };
-    let avg_mins = if recap.plays > 0 {
-        format!("{:.1}m", recap.minutes as f32 / recap.plays as f32)
-    } else {
-        "0m".to_string()
-    };
+    let streak_val = format!("{}d", snap.current_streak_days);
+    let streak_sub = format!("Best: {} days", snap.longest_streak_days);
 
     let _ = local_count;
-    // 1. Hero KPI strip (4 glass/slate metric cards)
-    let kpis: [(&str, String, &str, &'static str); 4] = [
-        ("TOTAL PLAYS", recap.plays.to_string(), recap.month_label.as_str(), "play"),
-        ("TIME LISTENED", time_val, "Active playback", "clock"),
-        ("AVG PER TRACK", avg_mins, "Session pace", "chart"),
+    // 1. Hero KPI strip (4 glass/slate metric cards including Listening Streak)
+    let kpis: [(&str, String, String, &'static str); 4] = [
+        ("TOTAL PLAYS", recap.plays.to_string(), recap.month_label.clone(), "play"),
+        ("TIME LISTENED", time_val, "Active playback".to_string(), "clock"),
+        ("LISTENING STREAK", streak_val, streak_sub, "sparkles"),
         (
             "LIKED SONGS",
             format!("{}", snap.liked_songs.len()),
-            "Saved favorites",
+            "Saved favorites".to_string(),
             "heart",
         ),
     ];
 
-    let mut kpi_row = row().w_full().gap(14.0).wrap().margin(0.0, 0.0, 22.0, 0.0);
+    let mut kpi_row = row().w_full().gap(14.0).wrap().margin(0.0, 0.0, 18.0, 0.0);
     for (k, (eyebrow, value, sub_label, ic)) in kpis.into_iter().enumerate() {
         let mut card = col()
             .grow(1.0)
@@ -101,13 +169,19 @@ pub fn view<'a>(
                     ),
             )
             .child(text(value, bold(30.0, TEXT).tracking(-0.04)))
-            .child(text(sub_label.to_string(), font(12.0, TEXT_SECONDARY).lines(1)));
+            .child(text(sub_label, font(12.0, TEXT_SECONDARY).lines(1)));
         if lg {
             card = card.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
         }
         kpi_row = kpi_row.child(card);
     }
     page = page.child(kpi_row);
+
+    // 1b. Expandable/collapsible 16 Cadenza Badges dropdown
+    let badges = crate::shell::stats::evaluate_badges(snap, has_account, has_discord, uses_lossless);
+    let badges_card = crate::shell::stats::render_badges_dropdown(ui, &badges, "page-badges-toggle")
+        .margin(0.0, 0.0, 20.0, 0.0);
+    page = page.child(badges_card);
 
     // 2. Two-column analytics grid: Top Artists (left) + Top Tracks (right)
     let usable = (frame.width - frame.content_x - frame.gutter).max(320.0);
