@@ -187,12 +187,15 @@ pub fn shape(item: &YTItem, radius: f32) -> Shape {
     }
 }
 
-// a playlist of your own: custom picked picture if set, otherwise always Cadenza's Backdrop cover
+// a playlist of your own: custom picked picture if set, otherwise crisp album/song cover (no blur/text), or Backdrop gradient when empty
 pub fn playlist_art<'s>(choice: Option<&'s CoverChoice>, title: &'s str, id: &'s str, covers: &'s [String]) -> Art<'s> {
     let mut found = covers.iter().map(String::as_str).filter(|c| !c.is_empty());
     match choice {
         Some(CoverChoice::Picked(path)) => Art::Custom(path),
-        _ => Art::Generated { style: CoverStyle::Backdrop, title, seed: id, artwork: found.next() },
+        _ => match found.next() {
+            Some(url) => Art::Picture(url),
+            None => Art::Generated { style: CoverStyle::Backdrop, title, seed: id, artwork: None },
+        },
     }
 }
 

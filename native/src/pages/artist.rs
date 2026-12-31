@@ -1,5 +1,6 @@
 // an artist's page, apple music's moving banner (or its still, or youtube's) behind the round photo and name, about and latest release side by side, then the phone's sections
 
+use super::artwork;
 use super::sections::Look;
 use super::shelves::{self, Frame};
 use super::Covers;
@@ -7,9 +8,10 @@ use crate::backend::ArtistData;
 use crate::canvas::{apple_art, apple_art_format, ArtistEditorial};
 use crate::gfx::{Color, Fill, ImageId, Rect};
 use crate::theme::{bold, font, BG, SURFACE, TEXT, TEXT_SECONDARY};
-use crate::ui::{col, div, icon, id, image, paint, row, sub, text, text_raw, El, Painter, Ui};
+use crate::ui::{col, div, icon, id, id_at, id_pair, image, paint, row, sub, text, text_raw, El, Painter, Ui};
 use crate::widgets::{bounce, hover};
-use cadenza_core::youtube::models::{ArtistPage, SongItem, YTItem};
+use cadenza_core::youtube::models::{AlbumItem, ArtistPage, FeedSection, SongItem, YTItem};
+use std::collections::HashSet;
 
 // artist shelves keep their scroll ids apart from home's
 const SHELF_BASE: usize = 700;
@@ -30,6 +32,7 @@ pub enum ArtistAction {
     Radio,
     ToggleFollow,
     Open(YTItem),
+    SaveAlbum { browse_id: String, title: String },
 }
 
 impl ArtistView {
@@ -84,7 +87,7 @@ impl ArtistView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, area: Rect, top: f32, live: Option<ImageId>, live_fade: f32, following: bool) -> (El<'a>, ArtistAction) {
+    pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, area: Rect, top: f32, live: Option<ImageId>, live_fade: f32, following: bool, saved_playlists: &HashSet<String>) -> (El<'a>, ArtistAction) {
         let mut action = ArtistAction::None;
         if ui.clicked(id("artist-back")) {
             action = ArtistAction::Back;
@@ -180,12 +183,16 @@ impl ArtistView {
                 page = page.child(col().gap(14.0).pad(20.0, 0.0, 0.0, frame.content_x + 32.0).child(text(crate::i18n::tr(message.clone().into()), font(14.0, TEXT_SECONDARY))).child(retry));
             }
             Some(Ok(data)) => {
-                page = page.child(self.cards(ui, covers, data, frame, &mut action));
+                page = page.child(self.cards(ui, covers, data, frame, saved_playlists, &mut action));
                 for (i, section) in data.page.sections.iter().enumerate() {
                     if section.items.is_empty() {
                         continue;
                     }
-                    page = page.child(shelves::shelf(ui, covers, section, Look::Auto, SHELF_BASE + i, frame, None));
+                    if section.items.iter().any(|item| matches!(item, YTItem::Album(_))) {
+                        page = page.child(album_shelf(ui, covers, section, SHELF_BASE + i, frame, saved_playlists, &mut action));
+                    } else {
+                        page = page.child(shelves::shelf(ui, covers, section, Look::Auto, SHELF_BASE + i, frame, None));
+                    }
                 }
                 page = page.child(div().h(140.0));
             }
@@ -219,7 +226,7 @@ impl ArtistView {
     }
 
     // about and the latest release, side by side in Cadenza Liquid Glass
-    fn cards<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, data: &'a ArtistData, frame: &Frame, action: &mut ArtistAction) -> El<'a> {
+    fn cards<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, data: &'a ArtistData, frame: &Frame, saved_playlists: &HashSet<String>, action: &mut ArtistAction) -> El<'a> {
         let liquid = crate::theme::is_liquid_glass();
         let apple = self.editorial();
         let bio = apple.and_then(|a| a.bio.clone()).or_else(|| data.page.description.clone()).unwrap_or_else(|| format!("{} on YouTube Music.", self.name));
@@ -246,13 +253,25 @@ impl ArtistView {
         let latest_item = data.page.sections.iter().filter(|s| s.items.iter().any(|i| matches!(i, YTItem::Album(_)))).flat_map(|s| s.items.iter()).find(|i| matches!(i, YTItem::Album(_)));
         let apple_latest = apple.and_then(|a| a.latest.clone());
         let me = id("artist-latest");
+        let save_latest_id = id("artist-latest-save");
         let lit = hover(ui, me);
         let press = bounce(ui, me, 1.0, 0.98);
-        if ui.clicked(me) {
-            if let Some(item) = latest_item {
-                *action = ArtistAction::Open(item.clone());
+        let latest_album_ref = match latest_item {
+            Some(YTItem::Album(a)) => Some(a),
+            _ => None,
+        };
+        let latest_saved = latest_album_ref.is_some_and(|a| saved_playlists.contains(&a.title.trim().to_lowercase()));
+        if let Some(a) = latest_album_ref {
+            if ui.clicked(save_latest_id) {
+                *action = ArtistAction::SaveAlbum {
+                    browse_id: a.browse_id.clone(),
+                    title: a.title.clone(),
+                };
+            } else if ui.clicked(me) {
+                *action = ArtistAction::Open(YTItem::Album(a.clone()));
             }
         }
+        let save_latest_btn = latest_album_ref.map(|_| save_corner_btn(ui, save_latest_id, latest_saved));
         let (name, detail, cover) = match (latest_item, &apple_latest) {
             (Some(YTItem::Album(a)), apple) => {
                 let kind = apple.as_ref().map(|r| if r.single { "Single" } else { "Album" }).unwrap_or("Album");
@@ -283,7 +302,14 @@ impl ArtistView {
             .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.07 + 0.06 * lit) })
             .clip()
             .scale(press)
-            .child(text("Latest Release", bold(19.0, TEXT).tracking(-0.03)))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .align_center()
+                    .child(text("Latest Release", bold(19.0, TEXT).tracking(-0.03)))
+                    .child_opt(save_latest_btn),
+            )
             .child(row().gap(16.0).align_center().child(art.size(84.0, 84.0)).child(col().grow(1.0).min_w(0.0).gap(4.0).child(text(name, bold(15.5, TEXT).lines(2))).child(text(detail, font(13.0, TEXT_SECONDARY).lines(1)))));
         if liquid {
             latest = latest.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat());
@@ -393,4 +419,130 @@ fn round<'a>(ui: &mut Ui, me: &'static str, glyph: &'static str) -> El<'a> {
         btn = btn.glass(crate::theme::liquid_blur() * 0.75, crate::theme::liquid_sat()).clip();
     }
     btn
+}
+
+// Compact 1-tap Save Album corner button (saves directly to Library Playlists without downloading)
+fn save_corner_btn<'a>(ui: &mut Ui, me: crate::ui::Id, saved: bool) -> El<'a> {
+    let lit = hover(ui, me);
+    let press = bounce(ui, me, 1.08, 0.90);
+    let acc = crate::theme::accent();
+    row()
+        .id(me)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .no_shrink()
+        .bg(if saved {
+            acc.with_alpha(0.92)
+        } else {
+            Color::BLACK.with_alpha(0.62 + 0.22 * lit)
+        })
+        .stroke(
+            1.0,
+            if saved {
+                acc
+            } else {
+                Color::WHITE.with_alpha(0.18 + 0.24 * lit)
+            },
+        )
+        .shadow(4.0, 12.0, Color::BLACK.with_alpha(0.42))
+        .scale(press)
+        .child(icon(if saved { "check" } else { "playlistAdd" }, 14.0, if saved { BG } else { TEXT }))
+}
+
+// Dedicated album/EP/single shelf for Artist pages with 1-tap Save Album corner button on every album card
+fn album_shelf<'a>(
+    ui: &mut Ui,
+    covers: &mut Covers<'_>,
+    section: &'a FeedSection,
+    shelf_idx: usize,
+    frame: &Frame,
+    saved_playlists: &HashSet<String>,
+    action: &mut ArtistAction,
+) -> El<'a> {
+    let scroll_id = id_at("shelf", shelf_idx);
+    let step = ((frame.width - frame.content_x - frame.gutter) * 0.72).max(260.0);
+    let arrows = shelves::scroll_controls(ui, scroll_id, step);
+    let head = row()
+        .w_full()
+        .align_center()
+        .justify_between()
+        .pad(0.0, frame.gutter, 10.0, frame.content_x)
+        .child(text_raw(
+            crate::i18n::tr(section.title.as_str().into()),
+            bold(18.0, Color::WHITE.with_alpha(0.82)).tracking(-0.05).lines(1),
+        ))
+        .child_opt(arrows);
+
+    let mut cards = row()
+        .align_start()
+        .scroll_x(scroll_id)
+        .gap(16.0)
+        .pad(2.0, frame.gutter, 6.0, frame.content_x);
+
+    for (k, item) in section.items.iter().enumerate() {
+        let card_id = id_pair("artist-alb", shelf_idx, k);
+        let save_id = id_pair("artist-alb-save", shelf_idx, k);
+        let h = hover(ui, card_id);
+        let press = bounce(ui, card_id, 1.0, 0.97);
+
+        let save_btn = if let YTItem::Album(alb) = item {
+            let saved = saved_playlists.contains(&alb.title.trim().to_lowercase());
+            if ui.clicked(save_id) {
+                *action = ArtistAction::SaveAlbum {
+                    browse_id: alb.browse_id.clone(),
+                    title: alb.title.clone(),
+                };
+            } else if ui.clicked(card_id) {
+                covers.activate(item);
+            }
+            Some(save_corner_btn(ui, save_id, saved).absolute(Some(8.0), Some(8.0), None, None))
+        } else {
+            if ui.clicked(card_id) {
+                covers.activate(item);
+            }
+            None
+        };
+        if ui.context_clicked(card_id) {
+            covers.menu = Some(item.clone());
+        }
+
+        let art_sz = 138.0;
+        let art = artwork::artwork(covers, artwork::item_art(item), artwork::shape(item, 12.0), art_sz, art_sz)
+            .shadow(8.0 + 4.0 * h, 22.0 + 6.0 * h, Color::BLACK.with_alpha(0.38 + 0.14 * h))
+            .scale(1.0 + 0.025 * h)
+            .child_opt(save_btn);
+        let sub_text = match item {
+            YTItem::Album(AlbumItem { artists, year, .. }) => {
+                let names = artists.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ");
+                if !names.is_empty() {
+                    names
+                } else {
+                    year.map(|y| y.to_string()).unwrap_or_else(|| "Album".into())
+                }
+            }
+            YTItem::Song(s) => s.artist_names(),
+            YTItem::Playlist(p) => p.author.clone().or_else(|| p.song_count_text.clone()).unwrap_or_else(|| "Playlist".into()),
+            YTItem::Artist(a) => a.subtitle.clone().unwrap_or_else(|| "Artist".into()),
+        };
+        let card = col()
+            .id(card_id)
+            .w(152.0)
+            .no_shrink()
+            .p(7.0)
+            .radius(14.0)
+            .bg(Color::WHITE.with_alpha(0.06 * h))
+            .scale(press)
+            .child(art)
+            .child(
+                col()
+                    .margin(8.0, 0.0, 0.0, 0.0)
+                    .min_w(0.0)
+                    .child(text_raw(item.title(), font(13.0, TEXT).lines(1)))
+                    .child(text(sub_text, font(11.5, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
+            );
+        cards = cards.child(card);
+    }
+
+    col().pad(14.0, 0.0, 20.0, 0.0).child(head).child(cards)
 }

@@ -67,6 +67,10 @@ pub enum Action {
     ResetBackdrop,
     TogglePin,
     DeletePlaylist,
+    // save an album or online collection directly into user Playlists without downloading
+    SaveToPlaylists,
+    // copy cross-platform shareable Cadenza playlist link to clipboard
+    SharePlaylist,
 }
 
 impl CollectionPage {
@@ -256,6 +260,13 @@ impl CollectionPage {
                     self.delete_armed = true;
                 }
             }
+        }
+
+        if ui.clicked(id("collection-save-pl")) {
+            action = Action::SaveToPlaylists;
+        }
+        if ui.clicked(id("collection-share")) {
+            action = Action::SharePlaylist;
         }
 
         // Build candidate list for the inline "+ Add songs" drawer before borrowing self immutably
@@ -674,6 +685,81 @@ impl CollectionPage {
             None
         };
 
+        let already_saved_as_pl = !this.editable
+            && library.is_some_and(|snap| {
+                snap.playlists
+                    .iter()
+                    .any(|p| p.name.trim().eq_ignore_ascii_case(title.trim()))
+            });
+
+        let save_pl_btn = if !this.editable && !is_downloads_page && !this.songs().is_empty() {
+            let sp_id = id("collection-save-pl");
+            let sp_lit = hover(ui, sp_id);
+            let sp_press = bounce(ui, sp_id, 1.03, 0.95);
+            let fg = if already_saved_as_pl { accent } else { TEXT };
+            let mut btn = row()
+                .id(sp_id)
+                .h(40.0)
+                .px(16.0)
+                .gap(7.0)
+                .align_center()
+                .no_shrink()
+                .radius(11.0)
+                .bg(if already_saved_as_pl {
+                    accent.with_alpha(0.18 + 0.06 * sp_lit)
+                } else if liquid {
+                    Color::WHITE.with_alpha(0.09 + 0.08 * sp_lit)
+                } else {
+                    SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * sp_lit)
+                })
+                .stroke(
+                    1.0,
+                    if already_saved_as_pl {
+                        accent.with_alpha(0.55)
+                    } else {
+                        Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * sp_lit } else { 0.12 + 0.10 * sp_lit })
+                    },
+                )
+                .scale(sp_press)
+                .child(icon(if already_saved_as_pl { "check" } else { "playlistAdd" }, 14.5, fg))
+                .child(text(if already_saved_as_pl { "Saved" } else { "Save to Playlists" }, bold(13.5, fg)));
+            if liquid && !already_saved_as_pl {
+                btn = btn.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
+            }
+            Some(btn)
+        } else {
+            None
+        };
+
+        let share_btn = if !this.songs().is_empty() && !is_downloads_page {
+            let sh_id = id("collection-share");
+            let sh_lit = hover(ui, sh_id);
+            let sh_press = bounce(ui, sh_id, 1.03, 0.95);
+            let mut btn = row()
+                .id(sh_id)
+                .h(40.0)
+                .px(if mobile { 12.0 } else { 15.0 })
+                .gap(7.0)
+                .align_center()
+                .no_shrink()
+                .radius(11.0)
+                .bg(if liquid {
+                    Color::WHITE.with_alpha(0.09 + 0.08 * sh_lit)
+                } else {
+                    SURFACE.lerp(SURFACE_ELEVATED, 0.5 + 0.5 * sh_lit)
+                })
+                .stroke(1.0, Color::WHITE.with_alpha(if liquid { 0.22 + 0.14 * sh_lit } else { 0.12 + 0.10 * sh_lit }))
+                .scale(sh_press)
+                .child(icon("share", 14.5, TEXT))
+                .child_if(!mobile, || text("Share", bold(13.5, TEXT)));
+            if liquid {
+                btn = btn.glass(crate::theme::liquid_blur(), crate::theme::liquid_sat()).clip();
+            }
+            Some(btn)
+        } else {
+            None
+        };
+
         let eyebrow = if is_downloads_page { "OFFLINE" } else if this.editable { "PLAYLIST" } else { "COLLECTION" };
         let actions_row = row()
             .gap(if mobile { 8.0 } else { 10.0 })
@@ -682,7 +768,9 @@ impl CollectionPage {
             .margin(if mobile { 10.0 } else { 14.0 }, 0.0, 0.0, 0.0)
             .child(play_btn)
             .child(shuffle_btn)
+            .child_opt(save_pl_btn)
             .child_opt(dl_btn)
+            .child_opt(share_btn)
             .child_opt(add_btn)
             .child_opt(clean_dups_btn)
             .child_opt(burger_btn);

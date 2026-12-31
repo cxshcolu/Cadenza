@@ -90,7 +90,7 @@ impl Integrations {
     pub fn tick(&mut self, backend: &Backend, settings: &AppSettings, song: Option<&SongItem>, position: f64, duration: f64, playing: bool, now: f32) {
         let dt = (now - self.last_tick).clamp(0.0, 1.0) as f64;
         self.last_tick = now;
-        if playing {
+        if playing && song.is_some() {
             self.listened += dt;
         }
         // written down every half a minute heard, so closing the app mid song still counts it next time

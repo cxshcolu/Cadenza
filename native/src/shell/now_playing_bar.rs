@@ -95,7 +95,28 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let custom_out = super::play_on::picked_output(shell).is_some();
     let out_open = shell.sheet.is_open() && shell.sheet.anchor_is(id("pill-output"));
     let remote_dev = shell.connect_remote_name();
-    let output_btn = if let Some(dev_name) = remote_dev {
+    let output_btn = if shell.jam.is_active() {
+        let me = id("pill-output");
+        let h = hover(ui, me);
+        let press = bounce(ui, me, 1.0, 0.94);
+        let acc = crate::theme::accent();
+        let bg = if out_open { acc } else { acc.with_alpha(0.16 + 0.08 * h) };
+        let fg = if out_open { Color::hex(0x0d0f14) } else { acc };
+        let label = format!("JAM · {}", shell.jam.listener_count.max(1));
+        row()
+            .id(me)
+            .h(button)
+            .gap(5.0)
+            .px(9.0)
+            .radius(10.0)
+            .align_center()
+            .no_shrink()
+            .bg(bg)
+            .stroke(1.0, acc.with_alpha(0.45))
+            .scale(press)
+            .child(icon("radio", 12.5, fg))
+            .child(text(label, crate::theme::bold(10.8, fg).lines(1)))
+    } else if let Some(dev_name) = remote_dev {
         let me = id("pill-output");
         let h = hover(ui, me);
         let press = bounce(ui, me, 1.0, 0.94);
@@ -200,6 +221,13 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
                 .absolute(Some(0.0), Some(0.0), None, Some(0.0))
                 .h(height * 0.46)
                 .bg_vertical(Color::WHITE.with_alpha(0.18), Color::TRANSPARENT),
+        );
+    } else {
+        pill = pill.child(
+            div()
+                .absolute(Some(0.0), Some(16.0), None, Some(16.0))
+                .h(1.0)
+                .bg(Color::WHITE.with_alpha(0.14)),
         );
     }
     let pill = pill

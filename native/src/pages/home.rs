@@ -605,6 +605,8 @@ fn mood_chips_bar<'a>(ui: &mut Ui, active: usize, frame: &Frame) -> El<'a> {
     let mut strip = row()
         .scroll_x(id("home-mood-strip"))
         .w_full()
+        .h(54.0)
+        .align_center()
         .gap(8.0)
         .pad(10.0, frame.gutter, 10.0, frame.content_x);
     for (i, label) in HOME_MOODS.iter().enumerate() {
@@ -1259,13 +1261,14 @@ mod tests {
             on_repeat: None,
             forgotten_favorites: vec![song("f1")],
             gacha_pool: vec![],
-            recap: MonthRecap { month_label: "NOVEMBER".into(), plays: 5, minutes: 15, top_songs: vec![TopSongEntry { song: song("m1"), plays: 5 }], top_artists: vec![] },
+            recap: MonthRecap { month_label: "NOVEMBER".into(), plays: 5, minutes: 15, unique_artists: 1, top_songs: vec![TopSongEntry { song: song("m1"), plays: 5 }], top_artists: vec![] },
             all_time_recap: MonthRecap::default(),
             monthly_recaps: vec![],
             current_streak_days: 0,
             longest_streak_days: 0,
             night_owl_plays: 0,
             early_bird_plays: 0,
+            daily_plays: vec![],
             most_played_songs: vec![],
             recently_added_songs: vec![],
             device_playlists: vec![],

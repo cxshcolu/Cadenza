@@ -5,9 +5,9 @@ use super::shelves::Frame;
 use super::{Covers, Opened};
 use crate::backend::{Backend, CollectionId, PlaylistEdit, LOCAL_DOWNLOADS_ID, LOCAL_LIKED_ID};
 use crate::gfx::Color;
-use crate::theme::{bold, font, ACCENT, HOVER, SURFACE, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
+use crate::theme::{bold, font, ACCENT, BG, HOVER, SURFACE, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
 use crate::ui::{col, div, icon, id, id_at, row, sub, text, text_raw, Curve, El, Ui};
-use crate::widgets::{bounce, hover};
+use crate::widgets::{bounce, hover, text_field, TextFieldOpts};
 use cadenza_core::library::{LibrarySnapshot, PlaylistSummary};
 use cadenza_core::youtube::models::{PlaylistItem, SongItem, YTItem};
 
@@ -68,10 +68,13 @@ pub enum LibraryAction {
     Delete(String),
     EditPlaylist(String),
     QueuePlaylist(String),
+    OpenFollowedArtist(String),
+    UnfollowArtist(String),
+    ImportLink(String),
 }
 
-// the chips along the top: Playlists, Liked, History (Statistics moved to its own sidebar tab)
-pub const FILTERS: [&str; 3] = ["Playlists", "Liked", "History"];
+// the chips along the top: Playlists, Followed, Liked, History (Statistics moved to its own sidebar tab)
+pub const FILTERS: [&str; 4] = ["Playlists", "Followed", "Liked", "History"];
 
 #[derive(Default)]
 pub struct LibraryPage {
@@ -85,6 +88,9 @@ pub struct LibraryPage {
     delete_armed: Option<String>,
     // most-recently-played playlist IDs first so playing Playlist #2 moves it right after Local files
     recent_playlist_order: Vec<String>,
+    // inline shared playlist link importer (YouTube, Spotify, Apple Music, Cadenza share links)
+    import_open: bool,
+    import_url: String,
 }
 
 impl LibraryPage {
@@ -178,21 +184,133 @@ impl LibraryPage {
             | LibraryAction::NewPlaylist
             | LibraryAction::OpenLocal
             | LibraryAction::EditPlaylist(_)
-            | LibraryAction::QueuePlaylist(_) => None,
+            | LibraryAction::QueuePlaylist(_)
+            | LibraryAction::OpenFollowedArtist(_)
+            | LibraryAction::UnfollowArtist(_)
+            | LibraryAction::ImportLink(_) => None,
         }
     }
 
-    pub fn view<'a>(&'a mut self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, downloads_count: usize) -> (El<'a>, LibraryAction) {
+    pub fn view<'a>(
+        &'a mut self,
+        ui: &mut Ui,
+        covers: &mut Covers<'_>,
+        frame: &Frame,
+        downloads_count: usize,
+        followed_artists: &[String],
+    ) -> (El<'a>, LibraryAction) {
         let mut action = LibraryAction::None;
         for i in 0..FILTERS.len() {
             if ui.clicked(id_at("lib-chip", i)) {
                 action = LibraryAction::Filter(i);
             }
         }
-        // the new playlist field is the one thing here that types, so it goes before the page borrows the rest
+        // the new playlist tile and inline playlist link importer run before the page borrows &self
         if ui.clicked(id("lib-new")) {
             action = LibraryAction::NewPlaylist;
         }
+        if ui.clicked(id("lib-import-toggle")) {
+            self.import_open = !self.import_open;
+            if self.import_open {
+                ui.focus(id("lib-import-url"));
+            }
+        }
+        if ui.clicked(id("lib-import-close")) {
+            self.import_open = false;
+            self.import_url.clear();
+        }
+        if ui.clicked(id("lib-import-paste")) {
+            if let Some(pasted) = crate::system::paste_text() {
+                let trimmed = pasted.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.import_url.clear();
+                    self.import_open = false;
+                    action = LibraryAction::ImportLink(trimmed);
+                }
+            }
+        }
+        let import_bar_el = if self.import_open {
+            let (field, _, submitted) = text_field(
+                ui,
+                id("lib-import-url"),
+                &mut self.import_url,
+                TextFieldOpts {
+                    placeholder: "Paste YouTube, Spotify, Apple Music, or Cadenza playlist link…",
+                    max_len: 1024,
+                    icon: Some("link"),
+                    clearable: true,
+                    radius: 11.0,
+                    ..TextFieldOpts::default()
+                },
+            );
+            let url_trim = self.import_url.trim().to_string();
+            let can_go = !url_trim.is_empty();
+            if (submitted || ui.clicked(id("lib-import-go"))) && can_go {
+                action = LibraryAction::ImportLink(url_trim);
+                self.import_url.clear();
+                self.import_open = false;
+            }
+            let acc = crate::theme::accent();
+            let lg = crate::theme::is_liquid_glass();
+            let go_id = id("lib-import-go");
+            let go_h = if can_go { hover(ui, go_id) } else { 0.0 };
+            let paste_id = id("lib-import-paste");
+            let paste_h = hover(ui, paste_id);
+            let close_id = id("lib-import-close");
+            let close_h = hover(ui, close_id);
+            let mut bar = row()
+                .w_full()
+                .max_w(780.0)
+                .gap(8.0)
+                .p(10.0)
+                .radius(14.0)
+                .align_center()
+                .margin(14.0, 0.0, 0.0, 0.0)
+                .bg(if lg { Color::WHITE.with_alpha(0.08) } else { SURFACE })
+                .stroke(1.0, if lg { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.09) })
+                .child(div().grow(1.0).min_w(0.0).child(field))
+                .child(
+                    row()
+                        .id(paste_id)
+                        .h(38.0)
+                        .px(12.0)
+                        .gap(6.0)
+                        .radius(10.0)
+                        .center()
+                        .no_shrink()
+                        .bg(Color::WHITE.with_alpha(0.08 + 0.08 * paste_h))
+                        .stroke(1.0, Color::WHITE.with_alpha(0.10 + 0.08 * paste_h))
+                        .child(icon("link", 13.0, TEXT))
+                        .child(text("Paste & Import", bold(12.0, TEXT))),
+                )
+                .child(
+                    row()
+                        .id(go_id)
+                        .h(38.0)
+                        .px(14.0)
+                        .radius(10.0)
+                        .center()
+                        .no_shrink()
+                        .bg(if can_go { acc.lerp(Color::WHITE, 0.10 * go_h) } else { Color::WHITE.with_alpha(0.06) })
+                        .child(text("Import", bold(12.5, if can_go { BG } else { TEXT_TERTIARY }))),
+                )
+                .child(
+                    row()
+                        .id(close_id)
+                        .size(34.0, 34.0)
+                        .radius(9.0)
+                        .center()
+                        .no_shrink()
+                        .bg(Color::WHITE.with_alpha(0.05 + 0.08 * close_h))
+                        .child(icon("close", 12.0, TEXT_SECONDARY)),
+                );
+            if lg {
+                bar = bar.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
+            }
+            Some(bar)
+        } else {
+            None
+        };
         let this: &'a Self = self;
         let mobile = crate::system::MOBILE || frame.width < 520.0;
         let top_pad = if mobile { 54.0 } else { 96.0 };
@@ -202,9 +320,57 @@ impl LibraryPage {
             None => "Loading your library…".to_string(),
             Some(snap) => library_summary(snap),
         };
+        let imp_btn_id = id("lib-import-toggle");
+        let imp_h = hover(ui, imp_btn_id);
+        let imp_p = bounce(ui, imp_btn_id, 1.03, 0.96);
+        let acc = crate::theme::accent();
+        let lg = crate::theme::is_liquid_glass();
+        let mut import_btn = row()
+            .id(imp_btn_id)
+            .h(38.0)
+            .px(14.0)
+            .gap(7.0)
+            .radius(11.0)
+            .center()
+            .no_shrink()
+            .bg(if this.import_open {
+                acc.with_alpha(0.20)
+            } else if lg {
+                Color::WHITE.with_alpha(0.08 + 0.06 * imp_h)
+            } else {
+                SURFACE.lerp(Color::WHITE, 0.08 * imp_h)
+            })
+            .stroke(
+                1.0,
+                if this.import_open {
+                    acc.with_alpha(0.65)
+                } else if lg {
+                    crate::theme::liquid_rim()
+                } else {
+                    Color::WHITE.with_alpha(0.10 + 0.08 * imp_h)
+                },
+            )
+            .scale(imp_p)
+            .child(icon("link", 14.0, if this.import_open { acc } else { TEXT }))
+            .child(text("Import link", bold(13.0, if this.import_open { acc } else { TEXT })));
+        if lg && !this.import_open {
+            import_btn = import_btn.glass(crate::theme::liquid_blur() * 0.65, crate::theme::liquid_sat()).clip();
+        }
+        let header_row = row()
+            .w_full()
+            .justify_between()
+            .align_end()
+            .gap(16.0)
+            .child(
+                col()
+                    .min_w(0.0)
+                    .child(text("Library", bold(if mobile { 34.0 } else { 44.0 }, TEXT).tracking(-0.05)))
+                    .child(text(subtitle, font(14.0, TEXT_SECONDARY)).margin(4.0, 0.0, 0.0, 0.0)),
+            )
+            .child(import_btn);
         page = page
-            .child(text("Library", bold(if mobile { 34.0 } else { 44.0 }, TEXT).tracking(-0.05)))
-            .child(text(subtitle, font(14.0, TEXT_SECONDARY)).margin(4.0, 0.0, 0.0, 0.0))
+            .child(header_row)
+            .child_opt(import_bar_el)
             .child(chips(ui, this.filter).margin(20.0, 0.0, 0.0, 0.0));
         let Some(snap) = &this.snapshot else {
             return (div().w_full().h_full().child(page.child(skeleton_grid())), action);
@@ -257,6 +423,103 @@ impl LibraryPage {
                 page = page.child(tiles);
             }
             1 => {
+                let acc = crate::theme::accent();
+                let lg = crate::theme::is_liquid_glass();
+                if followed_artists.is_empty() {
+                    page = page.child(
+                        text(
+                            "Follow your favorite artists from their profile page to see them here and tune your Home feed.",
+                            font(14.0, TEXT_TERTIARY),
+                        )
+                        .margin(24.0, 0.0, 0.0, 4.0),
+                    );
+                } else {
+                    let mut list = row().wrap().align_start().gap(12.0).margin(22.0, 0.0, 0.0, 0.0);
+                    for (i, artist_name) in followed_artists.iter().enumerate() {
+                        let card_id = id_at("lib-followed-card", i);
+                        let unfollow_id = id_at("lib-followed-unfollow", i);
+                        let lit = hover(ui, card_id);
+                        let u_lit = hover(ui, unfollow_id);
+                        if ui.clicked(unfollow_id) {
+                            action = LibraryAction::UnfollowArtist(artist_name.clone());
+                        } else if ui.clicked(card_id) {
+                            action = LibraryAction::OpenFollowedArtist(artist_name.clone());
+                        }
+                        let lower_name = artist_name.trim().to_lowercase();
+                        // Look up artist cover/artwork from library songs
+                        let art_url = snap
+                            .recent_songs
+                            .iter()
+                            .chain(snap.liked_songs.iter())
+                            .find(|s| s.artists.iter().any(|a| a.name.trim().to_lowercase() == lower_name))
+                            .map(|s| s.thumbnail.clone())
+                            .filter(|u| !u.is_empty());
+                        let initial = artist_name
+                            .trim()
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "♪".to_string());
+                        let tile_w = if frame.width < 560.0 { 164.0 } else { 184.0 };
+                        let art_sq = tile_w - 20.0;
+                        let cover_img = art_url.as_deref().and_then(|u| covers.get(u, art_sq, art_sq));
+                        let cover_box = div()
+                            .size(art_sq, art_sq)
+                            .radius(14.0)
+                            .bg(acc.with_alpha(0.14))
+                            .stroke(1.0, Color::WHITE.with_alpha(0.10))
+                            .clip()
+                            .child(if let Some(tex) = cover_img {
+                                crate::ui::image(tex).w_full().h_full().radius(14.0)
+                            } else {
+                                row()
+                                    .w_full()
+                                    .h_full()
+                                    .center()
+                                    .bg_vertical(acc.with_alpha(0.24), Color::hex(0x141822))
+                                    .child(text(initial, bold(44.0, acc)))
+                            })
+                            .child(
+                                row()
+                                    .id(unfollow_id)
+                                    .absolute(Some(8.0), Some(8.0), None, None)
+                                    .px(9.0)
+                                    .py(4.0)
+                                    .radius(8.0)
+                                    .bg(Color::hex(0x0d0f14).with_alpha(0.76 + 0.16 * u_lit))
+                                    .stroke(1.0, Color::WHITE.with_alpha(0.16 + 0.14 * u_lit))
+                                    .child(text(if u_lit > 0.5 { "Unfollow" } else { "Following" }, bold(10.5, TEXT))),
+                            );
+                        let mut card = col()
+                            .id(card_id)
+                            .w(tile_w)
+                            .p(10.0)
+                            .gap(9.0)
+                            .radius(18.0)
+                            .bg(if lg {
+                                Color::WHITE.with_alpha(0.055 + 0.05 * lit)
+                            } else {
+                                SURFACE.lerp(Color::WHITE.with_alpha(HOVER), lit)
+                            })
+                            .stroke(1.0, Color::WHITE.with_alpha(0.07 + 0.10 * lit))
+                            .child(cover_box)
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(2.0)
+                                    .px(2.0)
+                                    .child(text(artist_name.clone(), bold(14.0, TEXT).lines(1)))
+                                    .child(text("Artist · Following", font(11.5, TEXT_SECONDARY).lines(1))),
+                            );
+                        if lg {
+                            card = card.glass(crate::theme::liquid_blur() * 0.65, crate::theme::liquid_sat()).clip();
+                        }
+                        list = list.child(card);
+                    }
+                    page = page.child(list);
+                }
+            }
+            2 => {
                 if ui.clicked(id("lib-liked-play")) && !snap.liked_songs.is_empty() {
                     action = LibraryAction::Play(snap.liked_songs.clone(), 0);
                 }

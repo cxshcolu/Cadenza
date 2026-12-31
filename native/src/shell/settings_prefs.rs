@@ -145,6 +145,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Lyrics text size", keywords: "scale size font", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Romanise lyrics", keywords: "romaji korean hangul pinyin", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Lyrics translation", keywords: "translate deepl openai gemini claude ollama groq deepseek mistral google", cat: Category::NowPlaying, sub: None },
+    SearchEntry { title: "Lyrics sub-line display", keywords: "lyrics subline sub-line auto translation romanize off mode", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Readings in Hangul (Japanese, Chinese)", keywords: "korean hangul pronunciation japanese chinese 한글 발음", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Apple Music animated covers", keywords: "animated covers apple music tidal motion canvas moving background mirror", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "High quality animated covers", keywords: "sharpest best quality hd animated covers motion canvas", cat: Category::NowPlaying, sub: None },
@@ -559,6 +560,21 @@ pub(crate) fn followed_artists(s: &AppSettings) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn set_followed_artists(s: &mut AppSettings, list: Vec<String>) {
+    set_pref(s, &["taste", "followedArtists"], json!(list));
+}
+
+pub(crate) fn unlocked_badges(s: &AppSettings) -> Vec<String> {
+    dig(&s.prefs, &["badges", "unlocked"])
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_unlocked_badges(s: &mut AppSettings, list: Vec<String>) {
+    set_pref(s, &["badges", "unlocked"], json!(list));
+}
+
 pub(crate) fn is_following_artist(s: &AppSettings, artist_name: &str) -> bool {
     let target = artist_name.trim();
     if target.is_empty() {
@@ -673,11 +689,28 @@ pub(crate) fn autoplay_enabled(s: &AppSettings) -> bool {
 // 0 means songs join with no gap and no fade
 pub(crate) fn crossfade_secs(s: &AppSettings) -> f32 {
     match pref_str(s, &["playback", "transition"], "gapless") {
-        "crossfade" => pref_f32(s, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0),
+        "crossfade" => pref_f32(s, &["playback", "crossfadeSecs"], 0.0).clamp(0.0, 12.0),
         "quick" => 2.5,
         "smooth" => 8.0,
         "vinyl" => 0.8,
         _ => 0.0,
+    }
+}
+
+// integer crossfade duration (0..=12s) stored at ["playback", "crossfadeSecs"]
+pub(crate) fn crossfade_secs_u8(s: &AppSettings) -> u8 {
+    if pref_str(s, &["playback", "transition"], "gapless") == "gapless" {
+        return 0;
+    }
+    (crossfade_secs(s).round() as i32).clamp(0, 12) as u8
+}
+
+// synced lyrics sub-line display mode stored at ["lyrics", "subMode"]: "auto" | "translation" | "off"
+pub(crate) fn lyrics_sub_mode(s: &AppSettings) -> String {
+    match pref_str(s, &["lyrics", "subMode"], "auto") {
+        "translation" => "translation".to_string(),
+        "off" => "off".to_string(),
+        _ => "auto".to_string(),
     }
 }
 

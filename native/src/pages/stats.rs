@@ -25,6 +25,8 @@ pub fn view<'a>(
     has_account: bool,
     has_discord: bool,
     uses_lossless: bool,
+    followed_artists_count: usize,
+    synced_unlocked_badges: &[String],
 ) -> (El<'a>, StatsAction) {
     let mut action = StatsAction::None;
     let acc = crate::theme::accent();
@@ -77,9 +79,13 @@ pub fn view<'a>(
     };
 
     let mut period_strip = row()
-        .scroll_x(id("stats-page-periods"))
-        .w_full()
-        .gap(8.0)
+        .self_start()
+        .wrap()
+        .p(4.0)
+        .gap(6.0)
+        .radius(14.0)
+        .bg(if lg { Color::WHITE.with_alpha(0.06) } else { SURFACE })
+        .stroke(1.0, Color::WHITE.with_alpha(if lg { 0.14 } else { 0.08 }))
         .margin(0.0, 0.0, 18.0, 0.0);
     for (i, (label, _)) in periods.iter().enumerate() {
         let me = id_at("stats-page-pill", i);
@@ -89,52 +95,109 @@ pub fn view<'a>(
         period_strip = period_strip.child(
             row()
                 .id(me)
-                .h(34.0)
+                .h(32.0)
                 .px(14.0)
-                .radius(11.0)
+                .radius(10.0)
                 .center()
                 .no_shrink()
                 .bg(if on {
-                    acc.with_alpha(0.22)
-                } else if lg {
-                    Color::WHITE.with_alpha(0.06 + 0.06 * lit)
+                    Color::WHITE.with_alpha(0.95)
                 } else {
-                    SURFACE.lerp(SURFACE_ELEVATED, lit)
+                    Color::WHITE.with_alpha(0.06 * lit)
                 })
-                .stroke(
-                    1.0,
-                    if on {
-                        acc.with_alpha(0.75)
-                    } else {
-                        Color::WHITE.with_alpha(if lg { 0.16 } else { 0.08 })
-                    },
-                )
                 .scale(press)
                 .child(text(
                     label.clone(),
-                    bold(12.5, if on { TEXT } else { TEXT_SECONDARY.lerp(TEXT, lit) }),
+                    bold(12.5, if on { BG } else { TEXT_SECONDARY.lerp(TEXT, lit) }),
                 )),
         );
     }
     page = page.child(period_strip);
 
+    // Compact Monthly Wrapped banner — visible only during the last 3 days of the month (Mobile-only experience)
+    if crate::shell::stats::days_remaining_in_month() <= 3 {
+        let month_title = if snap.recap.month_label.is_empty() {
+            "Your Monthly Wrapped is available".to_string()
+        } else {
+            format!("Your {} Wrapped is available", snap.recap.month_label)
+        };
+        let wrapped_banner = row()
+            .w_full()
+            .pad(12.0, 16.0, 12.0, 16.0)
+            .margin(0.0, 0.0, 18.0, 0.0)
+            .gap(12.0)
+            .radius(14.0)
+            .align_center()
+            .bg(acc.with_alpha(if lg { 0.14 } else { 0.10 }))
+            .stroke(1.0, acc.with_alpha(0.38))
+            .child(
+                row()
+                    .w(34.0)
+                    .h(34.0)
+                    .radius(10.0)
+                    .center()
+                    .no_shrink()
+                    .bg(acc.with_alpha(0.20))
+                    .child(icon("sparkles", 16.0, acc)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(month_title, bold(13.5, TEXT).lines(1)))
+                    .child(text(
+                        "Check it out on Cadenza Mobile — Monthly Wrapped is only available on mobile.",
+                        font(12.0, TEXT_SECONDARY).lines(1),
+                    )),
+            )
+            .child(
+                row()
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(8.0)
+                    .no_shrink()
+                    .bg(acc.with_alpha(0.18))
+                    .child(text("MOBILE ONLY", bold(10.0, acc).tracking(0.08))),
+            );
+        page = page.child(wrapped_banner);
+    }
+
     let recap = periods[selected_idx].1;
-    let hours = recap.minutes / 60;
+    let days = recap.minutes / 1440;
+    let hours = (recap.minutes % 1440) / 60;
     let mins = recap.minutes % 60;
-    let time_val = if hours > 0 {
+    let time_val = if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
         format!("{hours}h {mins}m")
     } else {
         format!("{mins}m")
+    };
+    let avg_min = if recap.plays > 0 {
+        recap.minutes as f32 / recap.plays as f32
+    } else {
+        0.0
+    };
+    let time_sub = if days > 0 {
+        format!("{:.1}h total · {:.1}m/play", recap.minutes as f32 / 60.0, avg_min)
+    } else if recap.plays > 0 {
+        format!("{} min · {:.1}m/play", recap.minutes, avg_min)
+    } else {
+        "Active playback only".to_string()
     };
     let streak_val = format!("{}d", snap.current_streak_days);
     let streak_sub = format!("Best: {} days", snap.longest_streak_days);
 
     let _ = local_count;
-    // 1. Hero KPI strip (4 glass/slate metric cards including Listening Streak)
+    let usable = (frame.width - frame.content_x - frame.gutter).max(320.0);
+    let wide = usable > 780.0;
+
+    // 1. Hero KPI strip (4 equal-width glass/slate metric cards)
     let kpis: [(&str, String, String, &'static str); 4] = [
         ("TOTAL PLAYS", recap.plays.to_string(), recap.month_label.clone(), "play"),
-        ("TIME LISTENED", time_val, "Active playback".to_string(), "clock"),
-        ("LISTENING STREAK", streak_val, streak_sub, "sparkles"),
+        ("TIME LISTENED", time_val, time_sub, "clock"),
+        ("LISTENING STREAK", streak_val, streak_sub, "flame"),
         (
             "LIKED SONGS",
             format!("{}", snap.liked_songs.len()),
@@ -143,11 +206,15 @@ pub fn view<'a>(
         ),
     ];
 
-    let mut kpi_row = row().w_full().gap(14.0).wrap().margin(0.0, 0.0, 18.0, 0.0);
+    let mut kpi_row = row().w_full().gap(14.0).margin(0.0, 0.0, 18.0, 0.0);
+    if !wide {
+        kpi_row = kpi_row.wrap();
+    }
     for (k, (eyebrow, value, sub_label, ic)) in kpis.into_iter().enumerate() {
         let mut card = col()
+            .w_pct(if wide { 0.25 } else { 0.48 })
             .grow(1.0)
-            .min_w(180.0)
+            .min_w(0.0)
             .p(18.0)
             .gap(8.0)
             .radius(16.0)
@@ -164,11 +231,12 @@ pub fn view<'a>(
                             .size(28.0, 28.0)
                             .radius(8.0)
                             .center()
+                            .no_shrink()
                             .bg(if k == 0 { acc.with_alpha(0.18) } else { Color::WHITE.with_alpha(0.06) })
                             .child(icon(ic, 13.5, if k == 0 { acc } else { TEXT_SECONDARY })),
                     ),
             )
-            .child(text(value, bold(30.0, TEXT).tracking(-0.04)))
+            .child(text(value, bold(28.0, TEXT).tracking(-0.04).lines(1)))
             .child(text(sub_label, font(12.0, TEXT_SECONDARY).lines(1)));
         if lg {
             card = card.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
@@ -177,19 +245,288 @@ pub fn view<'a>(
     }
     page = page.child(kpi_row);
 
-    // 1b. Expandable/collapsible 16 Cadenza Badges dropdown
-    let badges = crate::shell::stats::evaluate_badges(snap, has_account, has_discord, uses_lossless);
+    // 1a. Balanced Bento Row: Interactive Mouse-Hover 12-Week Heatmap (left) + Top Artist Milestone Card (right)
+    {
+        let mut counts_84 = vec![0usize; 84];
+        let mut dates_84 = vec![String::new(); 84];
+        let src_len = snap.daily_plays.len();
+        let take_n = src_len.min(84);
+        let offset = 84 - take_n;
+        for (i, (date_str, count)) in snap.daily_plays[src_len - take_n..].iter().enumerate() {
+            counts_84[offset + i] = *count;
+            dates_84[offset + i] = date_str.clone();
+        }
+        let active_days_count = counts_84.iter().filter(|&&c| c > 0).count();
+        let (peak_idx, peak_plays) = counts_84
+            .iter()
+            .enumerate()
+            .max_by_key(|&(_, &c)| c)
+            .map(|(i, &c)| (i, c))
+            .unwrap_or((0, 0));
+        let max_cell = peak_plays.max(1) as f32;
+
+        // Build real interactive 12-column × 7-row mouse-hover cells
+        let mut hovered_info: Option<(String, usize)> = None;
+        let mut cols_row = row().w_full().gap(5.0);
+        for col_i in 0..12usize {
+            let mut week_col = col().grow(1.0).min_w(0.0).gap(5.0);
+            for row_i in 0..7usize {
+                let idx = col_i * 7 + row_i;
+                let c = counts_84[idx];
+                let cell_id = id_at("stats-heat-cell", idx);
+                let h = hover(ui, cell_id);
+                if h > 0.25 {
+                    let d = dates_84.get(idx).cloned().unwrap_or_default();
+                    hovered_info = Some((d, c));
+                }
+                let base_color = if c == 0 {
+                    Color::WHITE.with_alpha(0.055)
+                } else {
+                    let t = (c as f32 / max_cell).clamp(0.0, 1.0);
+                    acc.with_alpha(0.24 + 0.76 * t.sqrt())
+                };
+                let cell_color = base_color.lerp(Color::WHITE, 0.22 * h);
+                let border_alpha = if h > 0.1 {
+                    0.75 * h
+                } else if c > 0 && c == peak_plays {
+                    0.42
+                } else {
+                    0.05
+                };
+                let cell = div()
+                    .id(cell_id)
+                    .w_full()
+                    .h(14.0)
+                    .radius(4.0)
+                    .bg(cell_color)
+                    .stroke(1.0, Color::WHITE.with_alpha(border_alpha))
+                    .scale(1.0 + 0.12 * h);
+                week_col = week_col.child(cell);
+            }
+            cols_row = cols_row.child(week_col);
+        }
+
+        let status_label = if let Some((ref d_str, cnt)) = hovered_info {
+            let noun = if cnt == 1 { "play" } else { "plays" };
+            if d_str.is_empty() {
+                format!("{cnt} {noun}")
+            } else {
+                format!("{d_str} · {cnt} {noun}")
+            }
+        } else if peak_plays > 0 {
+            let day_str = dates_84.get(peak_idx).map(String::as_str).unwrap_or("");
+            if day_str.is_empty() {
+                format!("{active_days_count} active days · Peak: {peak_plays} plays")
+            } else {
+                format!("{active_days_count} active days · Peak: {peak_plays} ({day_str})")
+            }
+        } else {
+            "No plays in last 12 weeks".to_string()
+        };
+
+        let mut legend = row().gap(4.0).align_center().child(text("Less", font(11.0, TEXT_TERTIARY)));
+        for alpha in [0.06f32, 0.28, 0.52, 0.76, 1.0] {
+            let swatch_col = if alpha < 0.1 {
+                Color::WHITE.with_alpha(0.06)
+            } else {
+                acc.with_alpha(alpha)
+            };
+            legend = legend.child(div().size(11.0, 11.0).radius(3.0).bg(swatch_col));
+        }
+        legend = legend.child(text("More", font(11.0, TEXT_TERTIARY)));
+
+        let mut heatmap_card = col()
+            .w_pct(if wide && recap.top_artists.first().is_some() { 0.65 } else { 1.0 })
+            .grow(1.0)
+            .min_w(0.0)
+            .p(20.0)
+            .gap(14.0)
+            .radius(18.0)
+            .bg(if lg { Color::WHITE.with_alpha(0.065) } else { SURFACE })
+            .stroke(1.0, Color::WHITE.with_alpha(if lg { 0.18 } else { 0.07 }))
+            .child(
+                row()
+                    .w_full()
+                    .align_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(text("Listening Activity", bold(17.5, TEXT).tracking(-0.02)))
+                            .child(text(
+                                status_label,
+                                font(12.0, if hovered_info.is_some() { acc } else { TEXT_SECONDARY }).lines(1),
+                            )),
+                    )
+                    .child(legend.no_shrink()),
+            )
+            .child(cols_row)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .child(text("12 weeks ago", font(11.0, TEXT_TERTIARY)))
+                    .child(text("Hover any day to inspect", font(10.5, TEXT_TERTIARY)))
+                    .child(text("Today", font(11.0, TEXT_TERTIARY))),
+            );
+        if lg {
+            heatmap_card = heatmap_card
+                .glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat())
+                .clip();
+        }
+
+        // Dedicated Top Artist Milestone spotlight card paired beside the heatmap
+        let milestone_card_opt = recap.top_artists.first().filter(|_| recap.plays > 0).map(|top_artist| {
+            let pct = ((top_artist.plays as f32 / recap.plays as f32) * 100.0)
+                .round()
+                .clamp(1.0, 100.0) as usize;
+            let tier_label = if top_artist.plays >= 100 {
+                "Superfan"
+            } else if top_artist.plays >= 25 {
+                "Top Listener"
+            } else {
+                "Rising Fan"
+            };
+            let pill_id = id("stats-top-artist-milestone");
+            let lit = hover(ui, pill_id);
+            let press = bounce(ui, pill_id, 1.015, 0.97);
+            if ui.clicked(pill_id) {
+                if let Some(aid) = top_artist.id.as_ref().filter(|s| !s.is_empty()) {
+                    action = StatsAction::Artist(aid.clone(), top_artist.name.clone());
+                }
+            }
+            let artist_thumb = recap
+                .top_songs
+                .iter()
+                .find(|e| {
+                    e.song.artists.iter().any(|ar| {
+                        ar.name.eq_ignore_ascii_case(&top_artist.name)
+                            || (top_artist.id.is_some() && ar.id == top_artist.id)
+                    })
+                })
+                .map(|s| s.song.thumbnail.as_str())
+                .filter(|t| !t.is_empty());
+            let avatar_img = artist_thumb.and_then(|u| covers.get(u, 60.0, 60.0));
+            let initial = top_artist
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "♪".into());
+            let avatar = div()
+                .size(60.0, 60.0)
+                .radius(30.0)
+                .bg(SURFACE_ELEVATED)
+                .stroke(1.8, acc.with_alpha(0.75))
+                .no_shrink()
+                .clip()
+                .child(match avatar_img {
+                    Some(img) => image(img).size(60.0, 60.0),
+                    None => row().w_full().h_full().center().child(text(initial, bold(22.0, acc))),
+                });
+
+            let mut card = col()
+                .id(pill_id)
+                .w_pct(if wide { 0.35 } else { 1.0 })
+                .grow(1.0)
+                .min_w(0.0)
+                .p(20.0)
+                .gap(14.0)
+                .radius(18.0)
+                .justify_between()
+                .bg(acc.with_alpha(0.10 + 0.05 * lit))
+                .stroke(1.0, acc.with_alpha(0.32 + 0.22 * lit))
+                .scale(press)
+                .child(
+                    row()
+                        .w_full()
+                        .align_center()
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .align_center()
+                                .child(icon("sparkles", 13.0, acc))
+                                .child(text("TOP ARTIST MILESTONE", bold(10.0, acc).tracking(0.09))),
+                        )
+                        .child(
+                            row()
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(999.0)
+                                .bg(acc.with_alpha(0.18))
+                                .child(text(tier_label, bold(10.0, acc))),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(14.0)
+                        .align_center()
+                        .child(avatar)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(text_raw(top_artist.name.as_str(), bold(20.0, TEXT).tracking(-0.03).lines(1)))
+                                .child(text(
+                                    format!("{}% of your listening · {} plays", pct, top_artist.plays),
+                                    font(12.5, TEXT_SECONDARY).lines(1),
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .align_center()
+                        .justify_between()
+                        .child(text("Click to open artist profile", font(11.5, TEXT_TERTIARY)))
+                        .child(icon("chevron", 12.0, acc)),
+                );
+            if lg {
+                card = card.glass(crate::theme::liquid_blur() * 0.7, crate::theme::liquid_sat()).clip();
+            }
+            card
+        });
+
+        let bento = if wide {
+            let mut r = row().w_full().gap(16.0).margin(0.0, 0.0, 18.0, 0.0).child(heatmap_card);
+            if let Some(mc) = milestone_card_opt {
+                r = r.child(mc);
+            }
+            r
+        } else {
+            let mut c = col().w_full().gap(14.0).margin(0.0, 0.0, 18.0, 0.0).child(heatmap_card);
+            if let Some(mc) = milestone_card_opt {
+                c = c.child(mc);
+            }
+            c
+        };
+        page = page.child(bento);
+    }
+
+    // 1b. Expandable/collapsible 32 Cadenza Badges dropdown
+    let badges = crate::shell::stats::evaluate_badges(
+        snap,
+        has_account,
+        has_discord,
+        uses_lossless,
+        followed_artists_count,
+        local_count,
+        synced_unlocked_badges,
+    );
     let badges_card = crate::shell::stats::render_badges_dropdown(ui, &badges, "page-badges-toggle")
-        .margin(0.0, 0.0, 20.0, 0.0);
+        .margin(0.0, 0.0, 18.0, 0.0);
     page = page.child(badges_card);
 
-    // 2. Two-column analytics grid: Top Artists (left) + Top Tracks (right)
-    let usable = (frame.width - frame.content_x - frame.gutter).max(320.0);
-    let wide = usable > 780.0;
-
-    // Top Artists panel with animated proportion bars
+    // 2. Two-column equal 50/50 analytics grid: Top Artists (left) + Top Tracks (right)
     let max_artist_plays = recap.top_artists.first().map(|a| a.plays).unwrap_or(1).max(1) as f32;
     let mut artists_panel = col()
+        .w_pct(if wide { 0.5 } else { 1.0 })
         .grow(1.0)
         .min_w(0.0)
         .p(20.0)
@@ -304,6 +641,7 @@ pub fn view<'a>(
     // Top Tracks panel with covers & play count badges
     let top_songs: Vec<SongItem> = recap.top_songs.iter().take(8).map(|e| e.song.clone()).collect();
     let mut tracks_panel = col()
+        .w_pct(if wide { 0.5 } else { 1.0 })
         .grow(1.0)
         .min_w(0.0)
         .p(20.0)

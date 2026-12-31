@@ -12,11 +12,11 @@ macro_rules! icon_files {
 }
 
 const SOURCES: &[(&str, &str)] = icon_files!(
-    "album", "arrowLeft", "arrowRight", "artist", "chevron", "clock", "close", "download", "edit", "expand", "flask", "folder", "folderFilled", "heart", "heartFilled",
-    "home", "homeFilled", "library", "libraryFilled", "lyrics", "cadenza", "more", "music", "mute", "next", "pause", "phone", "pin",
+    "album", "arrowLeft", "arrowRight", "artist", "badge", "bolt", "chevron", "clock", "close", "compass", "devices", "diamond", "download", "downloadDone", "edit", "expand", "flame", "flask", "folder", "folderFilled", "globe", "headphones", "heart", "heartFilled",
+    "home", "homeFilled", "hourglass", "hq", "infinity", "library", "libraryFilled", "lyrics", "cadenza", "medal", "moon", "more", "music", "mute", "next", "pause", "personAdd", "phone", "pin",
     "play", "playlistAdd", "playlistPlay", "plus", "pointer", "prev", "profile", "queue", "queueMusic", "radio", "repeat",
     "repeatOne", "search", "searchFilled", "settings", "share", "shuffle", "sidebar", "sidebarExpand", "skipTriangle",
-    "skipTriangleBack", "sparkles", "swap", "volume", "winMin", "winMax", "winRestore", "winClose", "lock", "link", "update", "chart",
+    "skipTriangleBack", "sparkles", "starCircle", "swap", "timelapse", "trophy", "verified", "volume", "weekend", "winMin", "winMax", "winRestore", "winClose", "lock", "link", "update", "chart",
     "grid", "list", "check", "info", "graphicEq", "discord", "google", "spotify",
 );
 

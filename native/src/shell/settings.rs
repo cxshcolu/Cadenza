@@ -205,12 +205,84 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let mut dirty_settings = false;
     let mut reset_defaults = false;
-    let header_bar = build_top_chrome(shell, ui, &sections);
-    let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults, (24.0, 44.0, 40.0, 44.0), None);
+    // Control Center Quick-Toggle clicks (Liquid Glass, Lossless FLAC, 8D Spatial, Animations)
+    if ui.clicked(id("sp-cc-glass")) {
+        let next = !super::settings_prefs::liquid_glass_enabled(&shell.settings);
+        set_pref(&mut shell.settings, &["appearance", "liquidGlass"], json!(next));
+        dirty_settings = true;
+    }
+    if ui.clicked(id("sp-cc-lossless")) {
+        let is_lossless = shell.settings.audio_quality == "lossless";
+        shell.settings.audio_quality = if is_lossless { "high".to_string() } else { "lossless".to_string() };
+        dirty_settings = true;
+    }
+    if ui.clicked(id("sp-cc-8d")) {
+        let cur = pref_bool(&shell.settings, &["audioLab", "spatial8d"], false);
+        set_pref(&mut shell.settings, &["audioLab", "spatial8d"], json!(!cur));
+        dirty_settings = true;
+    }
+    if ui.clicked(id("sp-cc-anim")) {
+        let next = !animations_enabled(&shell.settings);
+        set_pref(&mut shell.settings, &["appearance", "animations"], json!(next));
+        dirty_settings = true;
+    }
+    if ui.clicked(id("sp-side-profile")) {
+        shell.settings_ui.category = Category::Profiles;
+        shell.settings_ui.audio_lab_sub = None;
+        shell.settings_ui.devices.reset_sub();
+        shell.settings_ui.integrations.reset();
+    }
+
+    let sidebar_el = build_desktop_sidebar(shell, ui, exp_unlocked);
+    let control_center = build_control_center_strip(shell, ui);
+    let right_body = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults, (18.0, 34.0, 36.0, 34.0), None);
     apply_changes(shell, ui, dirty_settings, reset_defaults);
 
     let liquid = super::settings_prefs::liquid_glass_enabled(&shell.settings);
-    let mut card = col()
+    let accent = crate::theme::accent();
+    let close_h = hover(ui, id("sp-close"));
+    let close_s = bounce(ui, id("sp-close"), 1.06, 0.92);
+    let close_btn = row()
+        .id(id("sp-close"))
+        .size(32.0, 32.0)
+        .radius(10.0)
+        .center()
+        .no_shrink()
+        .bg(Color::WHITE.with_alpha(0.06 + 0.09 * close_h))
+        .stroke(1.0, Color::WHITE.with_alpha(0.08 + 0.08 * close_h))
+        .scale(close_s)
+        .child(icon("close", 13.5, Color::WHITE.with_alpha(0.75 + 0.25 * close_h)));
+
+    let right_header = row()
+        .w_full()
+        .no_shrink()
+        .pad(18.0, 26.0, 14.0, 34.0)
+        .gap(12.0)
+        .align_center()
+        .child(
+            row()
+                .size(32.0, 32.0)
+                .radius(10.0)
+                .center()
+                .no_shrink()
+                .bg(accent.with_alpha(0.16))
+                .stroke(1.0, accent.with_alpha(0.36))
+                .child(icon(shell.settings_ui.category.icon(), 15.0, accent)),
+        )
+        .child(text(shell.settings_ui.category.label(), bold(18.5, TEXT).tracking(-0.02)))
+        .child(div().grow(1.0))
+        .child(close_btn);
+
+    let right_pane = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(right_header)
+        .child(div().w_full().h(1.0).no_shrink().bg(Color::WHITE.with_alpha(if liquid { 0.10 } else { 0.06 })))
+        .child(control_center)
+        .child(right_body);
+
+    let mut card = row()
         .id(id("sp-card"))
         .w_full()
         .h_full()
@@ -237,11 +309,292 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .opacity(open)
         .scale(0.985 + 0.015 * open)
         .offset(0.0, 8.0 * (1.0 - open))
-        .child(header_bar)
-        .child(div().w_full().h(1.0).no_shrink().bg(Color::WHITE.with_alpha(if liquid { 0.14 } else { 0.06 })))
-        .child(right);
+        .child(sidebar_el)
+        .child(div().w(1.0).h_full().no_shrink().bg(Color::WHITE.with_alpha(if liquid { 0.12 } else { 0.06 })))
+        .child(right_pane);
 
     ui.render(scene, text_system, card, card_rect);
+}
+
+// Brand-new Desktop Settings Split-Pane Sidebar: Profile chip, sticky search, grouped categories, and Cadenza 2.0 footer
+fn build_desktop_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, exp_unlocked: bool) -> El<'a> {
+    let liquid = super::settings_prefs::liquid_glass_enabled(&shell.settings);
+    let accent = crate::theme::accent();
+
+    // Brand header (5-tap secret unlock for the hidden Experimental tab)
+    let brand = row()
+        .id(id("sp-secret-exp"))
+        .w_full()
+        .gap(10.0)
+        .align_center()
+        .pad(4.0, 6.0, 12.0, 6.0)
+        .child(
+            row()
+                .size(30.0, 30.0)
+                .radius(9.0)
+                .center()
+                .no_shrink()
+                .bg(accent.with_alpha(0.18))
+                .stroke(1.0, accent.with_alpha(0.38))
+                .child(icon("cadenza", 16.0, accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text("Settings", bold(16.5, TEXT).tracking(-0.02)))
+                .child(text("Cadenza Studio", font(10.5, TEXT_SECONDARY))),
+        );
+
+    // Compact Profile Card inside Sidebar
+    let rid = super::settings_prefs::registered_id(&shell.settings);
+    let dc_user = super::settings_integrations::active_discord_user(shell);
+    let profile_name = dc_user
+        .as_ref()
+        .map(|u| if !u.display_name.is_empty() { u.display_name.clone() } else { u.username.clone() })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let g = pref_str(&shell.settings, &["profile", "googleName"], "").trim().to_string();
+            (!g.is_empty()).then_some(g)
+        })
+        .unwrap_or_else(|| "Cadenza Profile".to_string());
+    let profile_sub = if !rid.is_empty() {
+        format!("Cadenza ID · {rid}")
+    } else {
+        "Guest Mode · Sign in".to_string()
+    };
+    let prof_on = shell.settings_ui.category == Category::Profiles;
+    let prof_h = hover(ui, id("sp-side-profile"));
+    let profile_pill = row()
+        .id(id("sp-side-profile"))
+        .w_full()
+        .pad(8.0, 10.0, 8.0, 10.0)
+        .margin(0.0, 0.0, 10.0, 0.0)
+        .gap(10.0)
+        .radius(12.0)
+        .align_center()
+        .bg(if prof_on {
+            accent.with_alpha(0.18)
+        } else {
+            Color::WHITE.with_alpha(0.045 + 0.055 * prof_h)
+        })
+        .stroke(
+            1.0,
+            if prof_on {
+                accent.with_alpha(0.55)
+            } else {
+                Color::WHITE.with_alpha(0.07 + 0.07 * prof_h)
+            },
+        )
+        .child(
+            row()
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .center()
+                .no_shrink()
+                .bg(accent.with_alpha(0.22))
+                .child(icon("profile", 14.0, accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(profile_name, bold(12.5, TEXT).lines(1)))
+                .child(text(profile_sub, font(10.5, if !rid.is_empty() { accent } else { TEXT_SECONDARY }).lines(1))),
+        );
+
+    let (search_el, _, _) = text_field(
+        ui,
+        id("sp-search"),
+        &mut shell.settings_ui.search,
+        TextFieldOpts {
+            placeholder: "Search settings…",
+            max_len: 48,
+            icon: Some("search"),
+            clearable: true,
+            height: 34.0,
+            radius: 10.0,
+            px: 10.0,
+            icon_size: 13.0,
+            font_size: 12.0,
+            bg: Some(Color::WHITE.with_alpha(0.06)),
+            ..TextFieldOpts::default()
+        },
+    );
+
+    let mut list = col()
+        .scroll_y(id("sp-desktop-side-scroll"))
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .gap(3.0)
+        .pad(10.0, 0.0, 10.0, 0.0);
+
+    let query = shell.settings_ui.search.trim();
+    if !query.is_empty() {
+        let hits: Vec<_> = search_matches(query)
+            .into_iter()
+            .filter(|h| exp_unlocked || h.cat != Category::Experimental)
+            .collect();
+        if hits.is_empty() {
+            list = list.child(text("No matches found.", font(12.0, TEXT_SECONDARY)).margin(6.0, 0.0, 0.0, 6.0));
+        } else {
+            for (idx, hit) in hits.into_iter().take(12).enumerate() {
+                let me = id_at("sp-hit", idx);
+                let h = hover(ui, me);
+                list = list.child(
+                    col()
+                        .id(me)
+                        .w_full()
+                        .pad(7.0, 10.0, 7.0, 10.0)
+                        .radius(9.0)
+                        .gap(1.0)
+                        .bg(Color::WHITE.with_alpha(0.05 + 0.06 * h))
+                        .child(text(hit.title, bold(12.5, TEXT).lines(1)))
+                        .child(text(hit.cat.label(), font(10.5, accent).lines(1))),
+                );
+            }
+        }
+    } else {
+        const AP_BASE: &[Category] = &[Category::Appearance, Category::NowPlaying];
+        const AP_EXP: &[Category] = &[Category::Appearance, Category::NowPlaying, Category::Experimental];
+        let groups: &[(&str, &[Category])] = &[
+            ("PERSONALIZATION", if exp_unlocked { AP_EXP } else { AP_BASE }),
+            ("AUDIO & PLAYBACK", &[Category::AudioLab, Category::Playback]),
+            ("INTEGRATIONS & LIBRARY", &[Category::Integrations, Category::Local, Category::Storage]),
+            ("SYSTEM & PRIVACY", &[Category::Behavior, Category::Telemetry, Category::Advanced]),
+        ];
+        for (gi, (glabel, cats)) in groups.iter().enumerate() {
+            list = list.child(
+                text(*glabel, bold(9.5, Color::WHITE.with_alpha(0.42)).tracking(0.10))
+                    .margin(if gi == 0 { 2.0 } else { 10.0 }, 0.0, 4.0, 8.0),
+            );
+            for cat in *cats {
+                let idx = Category::ALL.iter().position(|c| c == cat).unwrap_or(0);
+                let me = id_at("sp-cat", idx);
+                let on = shell.settings_ui.category == *cat;
+                let h = hover(ui, me);
+                let s = bounce(ui, me, 1.01, 0.97);
+                list = list.child(
+                    row()
+                        .id(me)
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .gap(9.0)
+                        .radius(9.0)
+                        .align_center()
+                        .bg(if on {
+                            accent.with_alpha(0.18)
+                        } else {
+                            Color::WHITE.with_alpha(0.06 * h)
+                        })
+                        .stroke(
+                            1.0,
+                            if on {
+                                accent.with_alpha(0.45)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .scale(s)
+                        .child_if(on, || div().size(3.0, 14.0).radius(1.5).bg(accent))
+                        .child(icon(cat.icon(), 13.5, if on { accent } else { TEXT_SECONDARY.lerp(TEXT, h) }))
+                        .child(text(cat.label(), if on { bold(12.5, TEXT) } else { font(12.5, TEXT_SECONDARY.lerp(TEXT, h)) })),
+                );
+            }
+        }
+    }
+
+    let footer = row()
+        .w_full()
+        .no_shrink()
+        .pad(8.0, 8.0, 4.0, 8.0)
+        .align_center()
+        .child(text(format!("Cadenza v{}", env!("CARGO_PKG_VERSION")), font(10.5, Color::WHITE.with_alpha(0.38))));
+
+    col()
+        .w(246.0)
+        .no_shrink()
+        .h_full()
+        .pad(14.0, 14.0, 12.0, 14.0)
+        .bg(if liquid { Color::rgba(1.0, 1.0, 1.0, 0.03) } else { SIDEBAR_BG })
+        .child(brand)
+        .child(profile_pill)
+        .child(search_el)
+        .child(list)
+        .child(footer)
+}
+
+// Brand-new Control Center Quick-Toggle Bento Strip at the top of Desktop Settings
+fn build_control_center_strip<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
+    let accent = crate::theme::accent();
+    let lg_on = super::settings_prefs::liquid_glass_enabled(&shell.settings);
+    let flac_on = shell.settings.audio_quality == "lossless";
+    let d8_on = pref_bool(&shell.settings, &["audioLab", "spatial8d"], false);
+    let anim_on = animations_enabled(&shell.settings);
+
+    let tiles: [(Id, &'static str, &'static str, &'static str, bool, Color); 4] = [
+        (id("sp-cc-glass"), "sparkles", "Liquid Glass", if lg_on { "On" } else { "Off" }, lg_on, accent),
+        (id("sp-cc-lossless"), "hq", "Lossless FLAC", if flac_on { "Active" } else { "High" }, flac_on, Color::hex(0x38bdf8)),
+        (id("sp-cc-8d"), "radio", "8D Spatial", if d8_on { "Orbiting" } else { "Off" }, d8_on, Color::hex(0xa78bfa)),
+        (id("sp-cc-anim"), "play", "Animations", if anim_on { "Smooth" } else { "Reduced" }, anim_on, Color::hex(0x34d399)),
+    ];
+
+    let mut strip = row()
+        .w_full()
+        .no_shrink()
+        .pad(12.0, 34.0, 4.0, 34.0)
+        .gap(10.0);
+    for (me, glyph, title, sub_lbl, on, tint) in tiles {
+        let h = hover(ui, me);
+        let s = bounce(ui, me, 1.02, 0.96);
+        strip = strip.child(
+            row()
+                .id(me)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(52.0)
+                .px(12.0)
+                .gap(10.0)
+                .radius(13.0)
+                .align_center()
+                .bg(if on {
+                    tint.with_alpha(0.16 + 0.06 * h)
+                } else {
+                    Color::WHITE.with_alpha(0.04 + 0.05 * h)
+                })
+                .stroke(
+                    1.0,
+                    if on {
+                        tint.with_alpha(0.52)
+                    } else {
+                        Color::WHITE.with_alpha(0.08 + 0.06 * h)
+                    },
+                )
+                .scale(s)
+                .child(
+                    row()
+                        .size(28.0, 28.0)
+                        .radius(9.0)
+                        .center()
+                        .no_shrink()
+                        .bg(if on { tint.with_alpha(0.24) } else { Color::WHITE.with_alpha(0.07) })
+                        .child(icon(glyph, 13.5, if on { tint } else { TEXT_SECONDARY })),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(text(title, bold(12.0, TEXT).lines(1)))
+                        .child(text(sub_lbl, font(10.5, if on { tint } else { TEXT_SECONDARY }).lines(1))),
+                ),
+        );
+    }
+    strip
 }
 
 // a change still waiting to be saved goes to disk once its moment has passed or the settings close, before anything can return early
@@ -1117,6 +1470,7 @@ pub(super) fn card_group<'a>() -> El<'a> {
         .w_full()
         .radius(16.0)
         .bg(if liquid { Color::rgba(1.0, 1.0, 1.0, 0.065) } else { CARD_BG })
+        .stroke(1.0, if liquid { crate::theme::liquid_rim() } else { Color::WHITE.with_alpha(0.065) })
         .pad(6.0, 6.0, 6.0, 6.0)
         .gap(2.0);
     if liquid {
@@ -2428,10 +2782,39 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .child(row_divider())
         .child(r_scache);
 
+    let cur_xfade = super::settings_prefs::crossfade_secs_u8(&shell.settings);
+    let mut xfade_row = row().w_full().gap(8.0);
+    for (secs_val, label) in [(0u8, "Off"), (2, "2s"), (4, "4s"), (6, "6s"), (8, "8s"), (12, "12s")] {
+        let xid = id(&format!("pb-xfade-pill-{secs_val}"));
+        if ui.clicked(xid) {
+            set_pref(&mut shell.settings, &["playback", "crossfadeSecs"], json!(secs_val));
+            set_pref(
+                &mut shell.settings,
+                &["playback", "transition"],
+                json!(if secs_val == 0 { "gapless" } else { "crossfade" }),
+            );
+            *dirty = true;
+        }
+        let active = cur_xfade == secs_val;
+        let acc = crate::theme::accent();
+        xfade_row = xfade_row.child(
+            row()
+                .id(xid)
+                .grow(1.0)
+                .py(9.0)
+                .radius(12.0)
+                .justify_center()
+                .align_center()
+                .bg(if active { acc.with_alpha(0.18) } else { Color::WHITE.with_alpha(0.05) })
+                .stroke(1.0, if active { acc.with_alpha(0.70) } else { Color::WHITE.with_alpha(0.10) })
+                .child(text(label, bold(12.0, if active { acc } else { TEXT }))),
+        );
+    }
+
     let t_mode = pref_str(&shell.settings, &["playback", "transition"], "gapless");
-    let t_secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0);
+    let t_secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 0.0).clamp(0.0, 12.0);
     let t_sub = match t_mode {
-        "crossfade" => format!("Crossfade · {}s", t_secs.round() as i32),
+        "crossfade" if t_secs > 0.0 => format!("Crossfade · {}s", t_secs.round() as i32),
         "quick" => "Quick Mix · 2.5s".to_string(),
         "smooth" => "Smooth Fade · 8s".to_string(),
         "vinyl" => "Vinyl Cut · 0.8s".to_string(),
@@ -2463,6 +2846,8 @@ fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'
         .w_full()
         .child(page_title("Playback"))
         .child(pb_group)
+        .child(section_title("Crossfade"))
+        .child(xfade_row)
         .child(section_title("Recommendation vibe"))
         .child(vibe_row)
         .child(section_title("Related"))
@@ -2703,9 +3088,68 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         }
         let active = cur_seek == key;
         let acc = crate::theme::accent();
+        let preview_key = key;
+        let preview_col = if active { acc } else { Color::WHITE.with_alpha(0.55) };
+        let mini_preview = crate::ui::paint(move |p: &mut crate::ui::Painter<'_>, r: crate::gfx::Rect| {
+            let cy = r.y + r.h * 0.5;
+            match preview_key {
+                "wavelength" => {
+                    let heights = [0.35_f32, 0.72, 0.95, 0.55, 0.82, 0.42, 0.65, 0.30, 0.48, 0.28];
+                    let n = heights.len();
+                    let bw = 3.0_f32;
+                    let step = (r.w - bw) / (n - 1).max(1) as f32;
+                    for (i, &hf) in heights.iter().enumerate() {
+                        let bh = (r.h * hf).max(3.0);
+                        let c = if i < 6 { preview_col } else { Color::WHITE.with_alpha(0.20) };
+                        p.scene.fill(crate::gfx::Rect::new(r.x + i as f32 * step, cy - bh * 0.5, bw, bh), 1.5, c);
+                    }
+                }
+                "wavey" => {
+                    let played_w = r.w * 0.62;
+                    let mut x = 0.0_f32;
+                    while x <= played_w {
+                        let y = cy + (x * 0.24).sin() * 4.0;
+                        p.scene.fill(crate::gfx::Rect::new(r.x + x, y - 1.2, 2.4, 2.4), 1.2, preview_col);
+                        x += 2.2;
+                    }
+                    p.scene.fill(crate::gfx::Rect::new(r.x + played_w, cy - 1.0, r.w - played_w, 2.0), 1.0, Color::WHITE.with_alpha(0.20));
+                }
+                _ => {
+                    let played_w = r.w * 0.62;
+                    p.scene.fill(crate::gfx::Rect::new(r.x, cy - 1.5, r.w, 3.0), 1.5, Color::WHITE.with_alpha(0.18));
+                    p.scene.fill(crate::gfx::Rect::new(r.x, cy - 1.5, played_w, 3.0), 1.5, preview_col);
+                }
+            }
+        })
+        .size(64.0, 16.0);
         seek_row = seek_row.child(
-            row()
+            col()
                 .id(sid)
+                .grow(1.0)
+                .py(10.0)
+                .gap(7.0)
+                .radius(12.0)
+                .align_center()
+                .bg(if active { acc.with_alpha(0.18) } else { Color::WHITE.with_alpha(0.05) })
+                .stroke(1.0, if active { acc.with_alpha(0.70) } else { Color::WHITE.with_alpha(0.10) })
+                .child(mini_preview)
+                .child(text(label, bold(12.0, if active { acc } else { TEXT }))),
+        );
+    }
+
+    let cur_sub_mode = super::settings_prefs::lyrics_sub_mode(&shell.settings);
+    let mut sub_mode_row = row().w_full().gap(8.0);
+    for (key, label) in [("auto", "Auto"), ("translation", "Translation"), ("off", "Off")] {
+        let mid = id(&format!("np-ly-submode-{key}"));
+        if ui.clicked(mid) && cur_sub_mode != key {
+            set_pref(&mut shell.settings, &["lyrics", "subMode"], json!(key));
+            *dirty = true;
+        }
+        let active = cur_sub_mode == key;
+        let acc = crate::theme::accent();
+        sub_mode_row = sub_mode_row.child(
+            row()
+                .id(mid)
                 .grow(1.0)
                 .py(10.0)
                 .radius(12.0)
@@ -2741,6 +3185,8 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
                 .child(row_divider())
                 .child(r_vid_cc),
         )
+        .child(section_title("Sub-line display"))
+        .child(sub_mode_row)
         .child(section_title("Lyrics translation"))
         .child(translation_section(shell, ui, dirty))
         .child(section_title("Artwork & Visuals"))

@@ -189,20 +189,32 @@ pub(super) struct Stage<'a> {
     pub time: f32,
 }
 
-// grows from the pill's own rectangle to the whole window, the panel rounds out mid flight and lands square with the content scaling along
+// Smooth pill-to-full-player morph: grows from the Now Playing pill's exact rectangle to full window
+// with natural corner un-rounding, frosted glass rim, subtle backdrop dim, and crisp content settle.
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32, from: Rect, time: f32) {
     let full = Rect::new(0.0, 0.0, w, h);
     let moving = open < 0.999;
     if moving {
-        scene.fill(full, 0.0, Color::BLACK.with_alpha(0.6 * open));
+        scene.fill(full, 0.0, Color::BLACK.with_alpha(0.72 * open));
         let lerp = |a: f32, b: f32| a + (b - a) * open;
-        let rect = Rect::new(lerp(from.x, 0.0), lerp(from.y, 0.0), lerp(from.w, w), lerp(from.h, h));
-        let radius = from.h * 0.5 * (1.0 - open) + 34.0 * (PI * open).sin();
-        let scale = (rect.w / w).max(rect.h / h);
-        let offset = (rect.x + (rect.w - w * scale) * 0.5, rect.y + (rect.h - h * scale) * 0.5);
+        let rect = Rect::new(
+            lerp(from.x, 0.0),
+            lerp(from.y, 0.0),
+            lerp(from.w, w),
+            lerp(from.h, h),
+        );
+        let start_r = (from.h * 0.42).min(24.0);
+        let radius = start_r * (1.0 - open).powf(1.25);
+        // Subtle elevated backing + frosted glass rim while morphing from the pill
+        scene.fill(rect, radius, crate::theme::BG.with_alpha(0.92 * open.min(1.0)));
+        let scale = 0.93 + 0.07 * open;
+        let offset = (
+            rect.x + (rect.w - w * scale) * 0.5,
+            rect.y + (rect.h - h * scale) * 0.5,
+        );
         scene.push_clip(rect, radius);
         scene.push_transform(scale, (0.0, 0.0), offset);
-        scene.push_opacity((open * 3.0).min(1.0));
+        scene.push_opacity(((open - 0.06) / 0.40).clamp(0.0, 1.0));
     }
     if shell.phone {
         super::phone_player::content(shell, ui, scene, text_system, w, h, time);
@@ -213,6 +225,16 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.pop_opacity();
         scene.pop_transform();
         scene.pop_clip();
+        let lerp = |a: f32, b: f32| a + (b - a) * open;
+        let rect = Rect::new(
+            lerp(from.x, 0.0),
+            lerp(from.y, 0.0),
+            lerp(from.w, w),
+            lerp(from.h, h),
+        );
+        let start_r = (from.h * 0.42).min(24.0);
+        let radius = start_r * (1.0 - open).powf(1.25);
+        scene.stroke(rect, radius, 1.0, Color::WHITE.with_alpha(0.18 * (1.0 - open)));
     }
 }
 

@@ -4,6 +4,7 @@ mod alert;
 mod cover_fade;
 mod devices;
 mod integrations;
+mod jam;
 mod lyrics;
 mod lyrics_anim;
 mod lyrics_menu;
@@ -171,8 +172,10 @@ pub struct Shell {
     net_retry_at: f32,
     // replies that need the gpu, kept until the window draws again
     deferred: Vec<Reply>,
-    // a message for the toast, and when it first showed
-    toast: Option<(String, Option<f32>)>,
+    // a message or achievement badge for the toast, and when it first showed
+    toast: Option<(toast::ToastKind, Option<f32>)>,
+    badge_toast_queue: VecDeque<toast::ToastKind>,
+    known_unlocked_badges: Option<HashSet<String>>,
     // the full player and the queue over it, and on a phone the lyrics that take the cover's place
     pub full_open: bool,
     pub queue_open: bool,
@@ -188,6 +191,8 @@ pub struct Shell {
     // user volume remembered before the 15-second sleep timer fade-out begins
     sleep_pre_fade_vol: Option<f32>,
     play_on: play_on::PlayOnUi,
+    pub(crate) jam: jam::JamState,
+    jam_last_tick: f32,
     // container and provider metadata for the playing audio stream and the prefetched next one
     pub stream_meta: Option<crate::backend::StreamMeta>,
     pub queued_stream_meta: Option<crate::backend::StreamMeta>,
@@ -286,6 +291,7 @@ pub struct Shell {
     focus_search: bool,
     // an artist's page over the tab (albums open over it), its closing copy, where it grew from, and its moving banner
     pub(crate) artist: Option<ArtistView>,
+    pending_open_artist: Option<String>,
     closing_artist: Option<ArtistView>,
     artist_from: Option<Rect>,
     artist_canvas: Option<crate::canvas::CanvasPlayer>,
@@ -433,6 +439,8 @@ impl Shell {
             lyrics_offsets: HashMap::new(),
             deferred: Vec::new(),
             toast: None,
+            badge_toast_queue: VecDeque::new(),
+            known_unlocked_badges: None,
             full_open: false,
             queue_open: false,
             lyrics_open: false,
@@ -441,6 +449,8 @@ impl Shell {
             sleep_timer: sleep_timer::SleepTimer::default(),
             sleep_pre_fade_vol: None,
             play_on: play_on::PlayOnUi::default(),
+            jam: jam::JamState::new(),
+            jam_last_tick: -10.0,
             stream_meta: None,
             queued_stream_meta: None,
             playlist_form: playlist_form::PlaylistForm::default(),
@@ -518,6 +528,7 @@ impl Shell {
             search: SearchPage::default(),
             focus_search: false,
             artist: None,
+            pending_open_artist: None,
             closing_artist: None,
             artist_from: None,
             artist_canvas: None,
@@ -536,6 +547,142 @@ impl Shell {
 
     pub fn submit_lossless_token(&mut self, token: String) {
         self.backend.submit_lossless_token(token);
+    }
+
+    pub(crate) fn jam_host_now(&mut self) {
+        let host_name = self.connect_device_name();
+        let code = self.jam.start_hosting(host_name);
+        let _ = crate::system::copy_text(code.clone());
+        self.jam_last_tick = -10.0;
+        self.backend.jam_connect(code.clone());
+        self.push_jam_host_state();
+        self.toast(format!("Hosting Jam · {code} (copied to clipboard)"));
+    }
+
+    pub(crate) fn jam_join_code(&mut self, raw_code: &str) {
+        match self.jam.start_joining(raw_code) {
+            Ok(code) => {
+                self.jam_last_tick = -10.0;
+                self.backend.jam_connect(code.clone());
+                self.backend.jam_pull(code.clone());
+                self.toast(format!("Joined Jam · {code}"));
+            }
+            Err(err) => {
+                self.toast(err);
+            }
+        }
+    }
+
+    pub(crate) fn jam_leave(&mut self) {
+        let was_host = self.jam.is_host();
+        if let Some(code) = self.jam.room_code.clone() {
+            if was_host {
+                self.backend.jam_delete(code.clone());
+                self.jam.leave();
+                self.toast(format!("Ended Jam · {code}"));
+            } else {
+                let did = self.connect_device_id();
+                self.backend.jam_signal(code.clone(), serde_json::json!({ "kind": "jam_bye", "device_id": did }));
+                self.backend.jam_disconnect();
+                self.jam.leave();
+                self.toast(format!("Left Jam · {code}"));
+            }
+        } else {
+            self.backend.jam_disconnect();
+            self.jam.leave();
+        }
+    }
+
+    fn push_jam_host_state(&mut self) {
+        let Some(code) = self.jam.room_code.clone() else { return };
+        let cur_id = self.current.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+        let cur_playing = self.playing();
+        let cur_pos_ms = (self.position() * 1000.0) as i64;
+        self.jam.last_pushed_song_id = cur_id;
+        self.jam.last_pushed_playing = cur_playing;
+        self.jam.last_pushed_pos_ms = cur_pos_ms;
+        let listener_count = self.jam.prune_silent_guests();
+        let session = self.jam.build_host_session(
+            &self.connect_device_id(),
+            self.current.clone(),
+            &self.queue,
+            self.index,
+            cur_pos_ms,
+            cur_playing,
+            self.player.volume(),
+            self.connect_now_ms(),
+        );
+        self.backend.jam_push(code, session, listener_count);
+    }
+
+    fn tick_jam(&mut self, now: f32) {
+        if !self.jam.is_active() {
+            return;
+        }
+        let interval = (jam::JAM_SYNC_INTERVAL_MS as f32) / 1000.0;
+        let elapsed = (now - self.jam_last_tick).abs();
+        if self.jam.is_host() {
+            let cur_id = self.current.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+            let cur_playing = self.playing();
+            let cur_pos_ms = (self.position() * 1000.0) as i64;
+            let track_changed = cur_id != self.jam.last_pushed_song_id;
+            let play_changed = cur_playing != self.jam.last_pushed_playing;
+            let expected_pos = if cur_playing {
+                self.jam.last_pushed_pos_ms + (elapsed * 1000.0) as i64
+            } else {
+                self.jam.last_pushed_pos_ms
+            };
+            let seek_jumped = !track_changed && (cur_pos_ms - expected_pos).abs() > 1_200;
+            if track_changed || play_changed || seek_jumped || elapsed >= interval {
+                self.jam_last_tick = now;
+                self.push_jam_host_state();
+            }
+        } else if self.jam.is_guest() {
+            // Apply pending post-load seek/pause immediately once the guest's track stream is ready
+            if (self.jam.pending_seek_ms.is_some() || self.jam.pending_playing.is_some())
+                && self.player.has_song()
+                && !self.buffering()
+            {
+                if let Some(seek_ms) = self.jam.pending_seek_ms.take() {
+                    self.seek_here((seek_ms.max(0) as f64) / 1000.0);
+                }
+                if let Some(should_play) = self.jam.pending_playing.take() {
+                    if should_play && !self.playing() {
+                        self.resume_or_retry();
+                    } else if !should_play && self.playing() {
+                        self.pause_playback();
+                    }
+                }
+            }
+            // Send lightweight presence heartbeat every 10s so host tracks live listener count
+            if (now - self.jam.last_hello_at).abs() >= 10.0 {
+                self.jam.last_hello_at = now;
+                if let Some(code) = self.jam.room_code.clone() {
+                    let did = self.connect_device_id();
+                    self.backend.jam_signal(code, serde_json::json!({ "kind": "jam_hello", "device_id": did }));
+                }
+            }
+            if elapsed >= interval {
+                self.jam_last_tick = now;
+                if let Some(code) = self.jam.room_code.clone() {
+                    self.backend.jam_pull(code);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_connect_state(&mut self) {
+        self.connect_session = None;
+        self.connect_devices.clear();
+        self.connect_anchor_song.clear();
+        self.connect_anchor_playing = false;
+        self.connect_anchor_pos_ms = 0.0;
+        self.connect_anchor_local_ms = 0;
+        self.connect_last_applied_at = 0;
+        self.connect_last_ws_local_ms = 0;
+        self.connect_transfer_lock_until_ms = 0;
+        self.connect_optimistic_until_ms = 0;
+        self.connect_hydrated_last_played = false;
     }
 
     pub(crate) fn connect_device_id(&self) -> String {
@@ -1654,7 +1801,33 @@ impl Shell {
             Reply::McpStatus(status) => {
                 self.mcp_status = status;
             }
-            Reply::Search { query, filter, result } => self.search.accept(query, filter, result),
+            Reply::Search { query, filter, result } => {
+                if let Some(pending) = self.pending_open_artist.take() {
+                    if query.eq_ignore_ascii_case(&pending) && filter.as_deref() == Some("artists") {
+                        if let Ok(ref res) = result {
+                            let found = res
+                                .top
+                                .iter()
+                                .chain(res.sections.iter().flat_map(|s| s.items.iter()))
+                                .find_map(|item| match item {
+                                    cadenza_core::youtube::models::YTItem::Artist(a) if !a.id.is_empty() => {
+                                        Some((a.id.clone(), a.title.clone()))
+                                    }
+                                    _ => None,
+                                });
+                            if let Some((aid, aname)) = found {
+                                self.open_artist(aid, aname, None);
+                                return;
+                            }
+                        }
+                        self.toast(format!("Couldn't open artist profile for {pending}."));
+                        return;
+                    } else {
+                        self.pending_open_artist = Some(pending);
+                    }
+                }
+                self.search.accept(query, filter, result);
+            }
             Reply::SearchMore { query, filter, result } => self.search.accept_more(query, filter, result),
             Reply::SearchSuggestions { query, suggestions } => self.search.accept_suggestions(query, suggestions),
             Reply::Moods(result) => self.search.moods = Some(result),
@@ -1773,6 +1946,10 @@ impl Shell {
                 ));
             }
             Reply::ConnectState { devices, session, clock_offset_ms } => {
+                if settings_prefs::registered_id(&self.settings).is_empty() {
+                    self.clear_connect_state();
+                    return;
+                }
                 self.connect_clock_offset_ms = clock_offset_ms;
                 self.connect_devices = devices;
                 let my_id = self.connect_device_id();
@@ -1866,7 +2043,73 @@ impl Shell {
                     self.connect_session = session;
                 }
             }
+            Reply::JamSignal { code, kind, device_id } => {
+                if !self.jam.is_host() || self.jam.room_code.as_deref() != Some(code.as_str()) {
+                    return;
+                }
+                if kind == "jam_hello" {
+                    self.jam.record_guest_hello(&device_id);
+                    self.push_jam_host_state();
+                } else if kind == "jam_bye" {
+                    self.jam.record_guest_bye(&device_id);
+                    self.push_jam_host_state();
+                }
+            }
+            Reply::JamRoom { code, session, listener_count } => {
+                if !self.jam.is_guest() || self.jam.room_code.as_deref() != Some(code.as_str()) {
+                    return;
+                }
+                if let Some(lc) = listener_count {
+                    self.jam.listener_count = lc.max(1);
+                }
+                if let Some(remote) = session {
+                    let local_id = self.current.as_ref().map(|s| s.id.as_str());
+                    let local_playing = self.playing();
+                    let local_pos_ms = (self.position() * 1000.0) as i64;
+                    let now_ms = self.connect_now_ms();
+                    let action = self.jam.compute_guest_sync(
+                        &remote,
+                        local_id,
+                        local_playing,
+                        local_pos_ms,
+                        now_ms,
+                    );
+                    let switching_track = action.play_song.is_some() && !action.queue.is_empty();
+                    if switching_track {
+                        self.jam.pending_seek_ms = action.seek_ms;
+                        self.jam.pending_playing = action.set_playing;
+                        self.play_list(action.queue, action.queue_index);
+                        if action.set_playing == Some(false) {
+                            self.pause_playback();
+                        }
+                    } else {
+                        if let Some(should_play) = action.set_playing {
+                            if should_play && !self.playing() {
+                                self.resume_or_retry();
+                            } else if !should_play && self.playing() {
+                                self.pause_playback();
+                            }
+                        }
+                        if let Some(seek_ms) = action.seek_ms {
+                            self.seek_here((seek_ms.max(0) as f64) / 1000.0);
+                        }
+                    }
+                } else {
+                    let was_connected = self.jam.synced_song.is_some() || !self.jam.host_name.is_empty();
+                    self.backend.jam_disconnect();
+                    self.jam.leave();
+                    if was_connected {
+                        self.toast(format!("Host ended Jam · {code}."));
+                    } else {
+                        self.toast(format!("No active Jam room found for {code}."));
+                    }
+                }
+            }
             Reply::ConnectRealtime { payload, clock_offset_ms } => {
+                if settings_prefs::registered_id(&self.settings).is_empty() {
+                    self.clear_connect_state();
+                    return;
+                }
                 self.connect_clock_offset_ms = clock_offset_ms;
                 let my_id = self.connect_device_id();
                 let now_ms = self.connect_now_ms();
@@ -1957,6 +2200,7 @@ impl Shell {
                     if close_deleted {
                         self.close_route();
                     }
+                    self.check_new_badges(&snapshot);
                     self.home.set_library(snapshot.clone());
                     self.library.accept(snapshot);
                 }
@@ -2222,6 +2466,7 @@ impl Shell {
         if self.restricted && !(self.video_mode && self.full_open && !self.hidden) {
             // while unfocused with background restriction on, skip decorative animations and tick slowly when playing or signed in for Cadenza Connect
             if self.playing()
+                || self.jam.is_active()
                 || self.sleep_timer.is_running()
                 || self.toast.is_some()
                 || !settings_prefs::registered_id(&self.settings).is_empty()
@@ -2313,6 +2558,9 @@ impl Shell {
         if !self.full_open && ui.has_focus() {
             push(Duration::from_millis(500));
         }
+        if self.jam.is_active() {
+            push(Duration::from_secs(1));
+        }
         if self.sleep_timer.is_running() {
             push(Duration::from_millis(500));
         }
@@ -2322,10 +2570,11 @@ impl Shell {
         {
             push(Duration::from_secs(4));
         }
-        if let Some((_, shown)) = &self.toast {
+        if let Some((kind, shown)) = &self.toast {
+            let dur = toast::shown_for(kind);
             match shown {
                 Some(since) => {
-                    let left = (toast::SHOWN_FOR + 0.05 - (time - *since)).max(0.0);
+                    let left = (dur + 0.05 - (time - *since)).max(0.0);
                     push(Duration::from_millis(16).min(Duration::from_secs_f32(left)));
                 }
                 None => return Some(Duration::ZERO),
@@ -2715,6 +2964,7 @@ impl Shell {
         profiles::draw_gate(self, ui, scene, text, m.width, m.height);
         window_controls::draw(self, ui, scene, text, m.width);
         self.push_player_mirror(false);
+        self.tick_jam(time);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_mpris();
         #[cfg(any(target_os = "linux", windows))]
@@ -3431,11 +3681,16 @@ impl Shell {
         let fade_id = sub(id("artist-canvas-fade"), id(&view.id));
         let fade = ui.flag(fade_id, live.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.6 } else { 0.0 });
         let following = settings_prefs::is_following_artist(&self.settings, &view.name);
+        let saved_playlists: HashSet<String> = self
+            .library
+            .snapshot()
+            .map(|s| s.playlists.iter().map(|p| p.name.trim().to_lowercase()).collect())
+            .unwrap_or_default();
         let clicked_rect = ui.clicked_rect();
         let (action, picks) = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
             let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-            let (el, action) = view.view(ui, &mut covers, &frame, main, m.corner_top + 4.0, live, fade, following);
+            let (el, action) = view.view(ui, &mut covers, &frame, main, m.corner_top + 4.0, live, fade, following, &saved_playlists);
             ui.render(scene, text, el, main);
             (action, covers.take())
         };
@@ -3486,6 +3741,9 @@ impl Shell {
                 if let Some(opened) = crate::pages::opens(&item) {
                     self.open(opened, clicked_rect);
                 }
+            }
+            ArtistAction::SaveAlbum { browse_id, title } => {
+                self.backend.save_album_to_playlists(browse_id, title);
             }
         }
         self.follow(picks, ui, clicked_rect);
@@ -3587,10 +3845,41 @@ impl Shell {
             Tab::Library => {
                 let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                 let frame = Frame { content_x, gutter: m.gutter, width: main.w };
-                let (view, action) = self.library.view(ui, &mut covers, &frame, self.downloaded_ids.len());
+                let followed_artists = settings_prefs::followed_artists(&self.settings);
+                let (view, action) = self.library.view(ui, &mut covers, &frame, self.downloaded_ids.len(), &followed_artists);
                 ui.render(scene, text, view, main);
                 let picks = covers.take();
                 match action {
+                    LibraryAction::OpenFollowedArtist(name) => {
+                        let lower = name.trim().to_lowercase();
+                        let resolved_id = self.library.snapshot().and_then(|snap| {
+                            snap.all_time_recap
+                                .top_artists
+                                .iter()
+                                .chain(snap.recap.top_artists.iter())
+                                .find(|a| a.name.trim().to_lowercase() == lower && a.id.as_deref().is_some_and(|s| !s.is_empty()))
+                                .and_then(|a| a.id.clone())
+                                .or_else(|| {
+                                    snap.recent_songs
+                                        .iter()
+                                        .chain(snap.liked_songs.iter())
+                                        .flat_map(|s| s.artists.iter())
+                                        .find(|a| a.name.trim().to_lowercase() == lower && a.id.as_deref().is_some_and(|s| !s.is_empty()))
+                                        .and_then(|a| a.id.clone())
+                                })
+                        });
+                        if let Some(aid) = resolved_id {
+                            self.open_artist(aid, name, None);
+                        } else {
+                            self.pending_open_artist = Some(name.clone());
+                            self.backend.search(&name, Some("artists"), self.settings.hide_explicit);
+                        }
+                    }
+                    LibraryAction::UnfollowArtist(name) => {
+                        settings_prefs::toggle_follow_artist(&mut self.settings, &name);
+                        self.backend.update_settings(self.settings.clone());
+                        self.toast(format!("Unfollowed {name}."));
+                    }
                     LibraryAction::Play(songs, i) => self.play_list(songs, i),
                     LibraryAction::Menu(item) => sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer),
                     LibraryAction::NewPlaylist => playlist_form::open_new(self, Vec::new()),
@@ -3630,6 +3919,10 @@ impl Shell {
                     }
                     LibraryAction::OpenSmartPlaylist(kind) => {
                         self.open_smart_playlist(kind, clicked_rect);
+                    }
+                    LibraryAction::ImportLink(url) => {
+                        self.toast("Importing playlist…".into());
+                        self.backend.import_playlist_link(url);
                     }
                     other => {
                         if let Some(opened) = self.library.handle(other, &self.backend) {
@@ -3676,25 +3969,26 @@ impl Shell {
             Tab::Stats => {
                 let local_count = self.local.tracks.len();
                 let snap = self.library.snapshot().cloned();
-                let has_account = !self
+                let has_account = !settings_prefs::registered_id(&self.settings).is_empty();
+                let has_discord = self
                     .settings
                     .prefs
-                    .pointer("/account/cadenzaId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .is_empty();
-                let has_discord = !self
-                    .settings
-                    .prefs
-                    .pointer("/integrations/discord/accessToken")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .is_empty()
+                    .pointer("/integrations/discord/account")
+                    .is_some_and(|v| !v.is_null())
+                    || !self
+                        .settings
+                        .prefs
+                        .pointer("/integrations/discord/accessToken")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .is_empty()
                     || self.connect_session.is_some();
                 let uses_lossless = self.settings.audio_quality == "lossless";
                 let (action, picks) = {
                     let mut covers = Covers::new(&mut self.images, &self.backend, scale);
                     let frame = Frame { content_x, gutter: m.gutter, width: main.w };
+                    let followed_count = settings_prefs::followed_artists(&self.settings).len();
+                    let synced_badges = settings_prefs::unlocked_badges(&self.settings);
                     let (view, action) = crate::pages::stats::view(
                         ui,
                         &mut covers,
@@ -3704,6 +3998,8 @@ impl Shell {
                         has_account,
                         has_discord,
                         uses_lossless,
+                        followed_count,
+                        &synced_badges,
                     );
                     ui.render(scene, text, view, main);
                     (action, covers.take())
@@ -3920,6 +4216,73 @@ impl Shell {
                     self.toast(format!("Added {n} tracks from {playlist_title} to queue."));
                 }
             }
+            Action::SaveToPlaylists => {
+                if songs.is_empty() {
+                    self.toast("No tracks to save yet.".into());
+                } else {
+                    let already = self
+                        .library
+                        .snapshot()
+                        .is_some_and(|s| s.playlists.iter().any(|p| p.name.trim().eq_ignore_ascii_case(playlist_title.trim())));
+                    if already {
+                        self.toast(format!("\"{playlist_title}\" is already in your Playlists."));
+                    } else {
+                        let new_id = format!("pl-album-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+                        let count = songs.len();
+                        self.backend.playlist(PlaylistEdit::Create {
+                            id: new_id,
+                            name: playlist_title.clone(),
+                            description: Some("Saved from Artist Album".to_string()),
+                            cover: None,
+                            songs,
+                        });
+                        self.toast(format!("Saved \"{playlist_title}\" ({count} tracks) to Playlists."));
+                    }
+                }
+            }
+            Action::SharePlaylist => {
+                if songs.is_empty() {
+                    self.toast("Add some songs before sharing this playlist.".into());
+                } else {
+                    let encoded_name: String = playlist_title
+                        .bytes()
+                        .map(|b| match b {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                            b' ' => "+".to_string(),
+                            _ => format!("%{b:02X}"),
+                        })
+                        .collect();
+                    let capped: Vec<&SongItem> = songs.iter().take(50).filter(|s| !s.id.is_empty()).collect();
+                    let ids: Vec<&str> = capped.iter().map(|s| s.id.as_str()).collect();
+                    let meta: Vec<serde_json::Value> = capped
+                        .iter()
+                        .map(|s| {
+                            let mut obj = serde_json::json!({
+                                "i": s.id,
+                                "t": s.title,
+                                "a": s.artist_names(),
+                            });
+                            if let Some(d) = s.duration.filter(|&d| d > 0) {
+                                obj["d"] = serde_json::json!(d);
+                            }
+                            obj
+                        })
+                        .collect();
+                    let mut link = format!("https://cxshcolu.me/cadenza?pl={encoded_name}&ids={}", ids.join(","));
+                    if let Ok(json_bytes) = serde_json::to_vec(&meta) {
+                        let b64 = encode_base64url(&json_bytes);
+                        if b64.len() <= 3600 {
+                            link.push_str("&d=");
+                            link.push_str(&b64);
+                        }
+                    }
+                    if crate::system::copy_text(link) {
+                        self.toast(format!("Copied share link for \"{playlist_title}\" ({} tracks).", ids.len()));
+                    } else {
+                        self.toast("Could not copy share link to clipboard.".into());
+                    }
+                }
+            }
             Action::PickPicture => {
                 if let CollectionId::Playlist(pid) = &reload {
                     self.backend.pick_playlist_cover(pid.clone());
@@ -3944,6 +4307,60 @@ impl Shell {
             }
         }
         self.home.top_bar(scene, main, ui.scroll_offset(id("collection-rows")));
+    }
+
+    // Compares newly unlocked Cadenza badges against the previous snapshot and triggers a glowing BADGE UNLOCKED toast
+    fn check_new_badges(&mut self, snap: &cadenza_core::library::LibrarySnapshot) {
+        let has_account = !settings_prefs::registered_id(&self.settings).is_empty();
+        let has_discord = self
+            .settings
+            .prefs
+            .pointer("/integrations/discord/account")
+            .is_some_and(|v| !v.is_null())
+            || !self
+                .settings
+                .prefs
+                .pointer("/integrations/discord/accessToken")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .is_empty()
+            || self.connect_session.is_some();
+        let uses_lossless = self.settings.audio_quality == "lossless";
+        let followed_count = settings_prefs::followed_artists(&self.settings).len();
+        let offline_count = self.downloaded_ids.len();
+        let mut synced = settings_prefs::unlocked_badges(&self.settings);
+        let eval = stats::evaluate_badges(
+            snap,
+            has_account,
+            has_discord,
+            uses_lossless,
+            followed_count,
+            offline_count,
+            &synced,
+        );
+        match self.known_unlocked_badges.as_mut() {
+            None => {
+                self.known_unlocked_badges = Some(eval.into_iter().filter(|b| b.unlocked).map(|b| b.id.to_string()).collect());
+            }
+            Some(known) => {
+                let mut newly_unlocked = Vec::new();
+                for b in eval {
+                    if b.unlocked && known.insert(b.id.to_string()) {
+                        if !synced.iter().any(|id| id == b.id) {
+                            synced.push(b.id.to_string());
+                        }
+                        newly_unlocked.push((b.title.to_string(), b.desc.to_string(), b.icon, b.hex, b.tier.label()));
+                    }
+                }
+                if !newly_unlocked.is_empty() {
+                    settings_prefs::set_unlocked_badges(&mut self.settings, synced);
+                    self.backend.update_settings(self.settings.clone());
+                    for (title, desc, glyph, hex, tier) in newly_unlocked {
+                        self.toast_badge(title, desc, glyph, hex, tier);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4108,4 +4525,46 @@ fn dominant_accent_hex(rgba: &[u8]) -> Option<u32> {
         return None;
     }
     Some(((best_rgb[0] as u32) << 16) | ((best_rgb[1] as u32) << 8) | (best_rgb[2] as u32))
+}
+
+fn encode_base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if self.jam.is_host() {
+            if let Some(code) = self.jam.room_code.clone() {
+                if let Some(cfg) = settings_prefs::supabase_config(&self.settings) {
+                    let _ = std::thread::spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            if let Ok(client) = reqwest::Client::builder()
+                                .timeout(std::time::Duration::from_secs(2))
+                                .build()
+                            {
+                                let _ = rt.block_on(cadenza_core::supabase::jam_delete_room(&client, &cfg, &code));
+                            }
+                        }
+                    })
+                    .join();
+                }
+            }
+        }
+    }
 }

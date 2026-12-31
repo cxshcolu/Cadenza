@@ -103,7 +103,45 @@ pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bot
         list = list.child(song_row(shell, ui, scale, item, 1.0, true, None));
     }
     let toggles = row().gap(6.0).child(toggle(ui, id("fpq-shuffle"), "shuffle", shell.shuffle)).child(toggle(ui, id("fpq-repeat"), "repeat", shell.repeat));
-    list = list.child(heading("UP NEXT", Some(toggles)));
+    let up_next_secs: i64 = shell
+        .queue
+        .iter()
+        .skip(after)
+        .filter_map(|s| s.duration)
+        .map(|d| d.max(0))
+        .sum();
+    let up_next_count = shell.queue.len().saturating_sub(after);
+    let up_next_meta = if up_next_count == 0 {
+        String::new()
+    } else if up_next_secs > 0 {
+        let mins = up_next_secs / 60;
+        let hrs = mins / 60;
+        let rem_m = mins % 60;
+        if hrs > 0 {
+            format!("{up_next_count} tracks · {hrs}h {rem_m}m")
+        } else {
+            format!("{up_next_count} tracks · {mins}m")
+        }
+    } else {
+        format!("{up_next_count} tracks")
+    };
+    let up_next_head = row()
+        .w_full()
+        .justify_between()
+        .align_center()
+        .h(36.0)
+        .margin(14.0, 0.0, 4.0, 2.0)
+        .child(
+            row()
+                .gap(8.0)
+                .align_center()
+                .child(text("UP NEXT", bold(11.0, Color::WHITE.with_alpha(0.55)).tracking(0.09)))
+                .child_if(!up_next_meta.is_empty(), || {
+                    text(up_next_meta.clone(), bold(10.5, crate::theme::accent()))
+                }),
+        )
+        .child(toggles);
+    list = list.child(up_next_head);
     if upcoming.is_empty() {
         list = list.child(text("Nothing's queued after this song yet.", font(14.0, Color::WHITE.with_alpha(0.6))).margin(6.0, 0.0, 0.0, 6.0));
     }

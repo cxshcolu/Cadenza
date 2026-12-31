@@ -386,11 +386,20 @@ impl Shell {
             }
         }
         self.lyrics_source = None;
+        // Anti-spam play counting: only record a play if the user actively listened >= 30s
+        // (or >= 50% of a short track under 60s, minimum 15s). Never record eagerly on Next/Prev!
         if let Some((done, started, heard)) = self.integrations.take_listen() {
-            self.backend.record_listen(done, started, heard);
+            let dur_ms = done.duration.unwrap_or(0).max(0) * 1000;
+            let min_ms = if dur_ms > 0 && dur_ms < 60_000 {
+                (dur_ms / 2).clamp(15_000, 30_000)
+            } else {
+                30_000
+            };
+            if heard >= min_ms {
+                self.backend.record_listen(done, started, heard);
+            }
         }
         self.integrations.song_started(&song, self.clock_at);
-        self.backend.record_play(song.clone(), self.integrations.started_ms());
         self.current = Some(song);
         self.push_player_mirror(true);
     }

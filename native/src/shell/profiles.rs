@@ -1024,6 +1024,7 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
                     set_pref(&mut shell.settings, &["profile", "googleName"], json!(""));
                     set_pref(&mut shell.settings, &["profile", "googleAvatarUrl"], json!(""));
                     set_pref(&mut shell.settings, &["profile", "registeredId"], json!(""));
+                    shell.clear_connect_state();
                     settings_dirty = true;
                     shell.refresh_greeting();
                     shell.toast("Signed out — switched back to your local Guest library.".into());
@@ -1048,6 +1049,7 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
                             shell.backend.switch_to_guest_library(rid.clone());
                         }
                         set_pref(&mut shell.settings, &["profile", "registeredId"], json!(""));
+                        shell.clear_connect_state();
                         shell.toast("Signed out — switched back to your local Guest library.".into());
                     }
                     settings_dirty = true;
@@ -1092,6 +1094,46 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         );
     }
 
+    // Top 3 Unlocked Trophy Badges pinned directly on the Profile Identity Card
+    let trophy_strip = shell.library.snapshot().and_then(|snap| {
+        let has_account = !super::settings_prefs::registered_id(&shell.settings).is_empty();
+        let has_discord = dc_authed || shell.connect_session.is_some();
+        let uses_lossless = shell.settings.audio_quality == "lossless";
+        let followed_count = super::settings_prefs::followed_artists(&shell.settings).len();
+        let offline_count = shell.local.tracks.len();
+        let synced_badges = super::settings_prefs::unlocked_badges(&shell.settings);
+        let badges = super::stats::evaluate_badges(
+            snap,
+            has_account,
+            has_discord,
+            uses_lossless,
+            followed_count,
+            offline_count,
+            &synced_badges,
+        );
+        let unlocked: Vec<_> = badges.into_iter().filter(|b| b.unlocked).take(3).collect();
+        if unlocked.is_empty() {
+            return None;
+        }
+        let mut strip = row().gap(8.0).wrap().margin(8.0, 0.0, 0.0, 0.0);
+        for b in unlocked {
+            let tint = Color::hex(b.hex);
+            strip = strip.child(
+                row()
+                    .px(9.0)
+                    .py(4.5)
+                    .gap(6.0)
+                    .radius(9.0)
+                    .align_center()
+                    .bg(tint.with_alpha(0.14))
+                    .stroke(1.0, tint.with_alpha(0.38))
+                    .child(icon("sparkles", 11.5, tint))
+                    .child(text(b.title, bold(11.0, TEXT))),
+            );
+        }
+        Some(strip)
+    });
+
     let photo_btn = (!is_phone).then(|| action_pill(ui, id("pf-photo-btn"), "Change photo", false, false));
     let sign_out_btn = is_registered.then(|| action_pill(ui, id("pf-sign-out"), "Sign out", true, false));
     let card_pad = if is_phone { (12.0, 16.0, 16.0, 16.0) } else { (14.0, 22.0, 22.0, 22.0) };
@@ -1125,7 +1167,8 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
                                 .gap(4.0)
                                 .child(name_block)
                                 .child(text(subtitle_line, font(12.5, TEXT_SECONDARY).lines(1)))
-                                .child(meta_chips.margin(6.0, 0.0, 0.0, 0.0)),
+                                .child(meta_chips.margin(6.0, 0.0, 0.0, 0.0))
+                                .child_opt(trophy_strip),
                         ),
                 ),
         )

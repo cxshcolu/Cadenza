@@ -1,6 +1,6 @@
 [package]
 name = "cadenza-native"
-version = "2.0.0"
+version = "2.1.0"
 description = "Cadenza, a native GPU-accelerated music player"
 authors = ["Cadenza"]
 edition = "2021"

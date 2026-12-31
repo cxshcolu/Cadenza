@@ -252,6 +252,14 @@ fn pick_best_candidate(items: &[Value], song: &SongItem, relaxed: bool) -> Optio
             if wd >= 60.0 && cd <= 35.0 {
                 continue;
             }
+            // Reject wild duration mismatches (e.g. sped-up or slowed edits)
+            if wd >= 60.0 && (cd - wd).abs() > 22.0 {
+                continue;
+            }
+        }
+        // Hard-reject sped-up, slowed, nightcore, remix, cover, karaoke, 8D uploads unless explicitly requested
+        if has_unwanted_variant(&song.title, &cand_title) {
+            continue;
         }
 
         let ct = normalize(&cand_title);
@@ -349,6 +357,17 @@ fn clean_artist_name(raw: &str) -> String {
         return trimmed[..trimmed.len() - 4].trim().to_string();
     }
     trimmed.to_string()
+}
+
+fn has_unwanted_variant(want_title: &str, cand_title: &str) -> bool {
+    let w = want_title.to_lowercase();
+    let c = cand_title.to_lowercase();
+    const TAGS: &[&str] = &[
+        "sped up", "speed up", "speedup", "nightcore", "slowed", "reverb",
+        "8d", "pitched", "tiktok", "remix", "mashup", "cover", "karaoke",
+        "instrumental", "chipmunk", "bass boosted", "lo-fi", "lofi",
+    ];
+    TAGS.iter().any(|tag| c.contains(tag) && !w.contains(tag))
 }
 
 fn normalize(s: &str) -> String {

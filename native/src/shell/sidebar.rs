@@ -184,6 +184,58 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text: &
     scene.push_clip(visible_rect, corner_r);
     ui.render(scene, text, rail, full_rect);
     scene.pop_clip();
+
+    // Frosted floating hover tooltips to the right of the sidebar rail
+    if open > 0.85 {
+        let mut hovered_tip: Option<(Rect, String)> = None;
+        let static_tips: [(Id, &str); 9] = [
+            (id("nav-home"), "Home"),
+            (id("nav-library"), "Library"),
+            (id("nav-stats"), "Statistics"),
+            (id("nav-search"), "Search"),
+            (id("rail-liked"), "Liked Songs"),
+            (id("rail-new"), "New Playlist"),
+            (id("rail-discord"), "Discord Server"),
+            (id("rail-settings"), "Settings"),
+            (id("rail-profile"), "Profile & Account"),
+        ];
+        for (tid, label) in static_tips {
+            if ui.hovered(tid) {
+                if let Some(r) = ui.rect(tid) {
+                    hovered_tip = Some((r, label.to_string()));
+                    break;
+                }
+            }
+        }
+        if hovered_tip.is_none() {
+            for (i, entry) in rail_playlists(shell).into_iter().enumerate() {
+                let me = id_at("rail-playlist", i);
+                if ui.hovered(me) {
+                    if let Some(r) = ui.rect(me) {
+                        hovered_tip = Some((r, entry.name));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((anchor, label)) = hovered_tip {
+            let tip_h = 30.0;
+            let tip_x = RAIL_X + RAIL_W + 10.0;
+            let tip_y = anchor.y + (anchor.h - tip_h) * 0.5;
+            let tip_w = (label.chars().count() as f32 * 7.6 + 24.0).clamp(64.0, 220.0);
+            let pill = row()
+                .h(tip_h)
+                .px(11.0)
+                .radius(9.0)
+                .align_center()
+                .glass(14.0, 1.25)
+                .bg(Color::hex(0x141822).with_alpha(0.92))
+                .stroke(1.0, Color::WHITE.with_alpha(0.14))
+                .shadow(6.0, 18.0, Color::BLACK.with_alpha(0.45))
+                .child(crate::ui::text(label, bold(12.0, Color::WHITE.with_alpha(0.94)).lines(1)));
+            ui.render(scene, text, pill, Rect::new(tip_x, tip_y, tip_w, tip_h));
+        }
+    }
 }
 
 fn nav_row<'a>(ui: &mut Ui, me: Id, name: &'static str, selected: bool) -> El<'a> {

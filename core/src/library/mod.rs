@@ -165,6 +165,8 @@ pub struct MonthRecap {
     pub month_label: String,
     pub plays: usize,
     pub minutes: usize,
+    #[serde(default)]
+    pub unique_artists: usize,
     pub top_songs: Vec<TopSongEntry>,
     pub top_artists: Vec<TopArtistEntry>,
 }
@@ -412,6 +414,8 @@ pub struct LibrarySnapshot {
     pub night_owl_plays: usize,
     #[serde(default)]
     pub early_bird_plays: usize,
+    #[serde(default)]
+    pub daily_plays: Vec<(String, usize)>,
     #[serde(default)]
     pub most_played_songs: Vec<SongItem>,
     #[serde(default)]
@@ -1324,6 +1328,7 @@ impl Library {
 
         let mut events_by_ym: HashMap<(i32, u32), Vec<&PlayEvent>> = HashMap::new();
         let mut active_days: Vec<chrono::NaiveDate> = Vec::new();
+        let mut daily_counts: HashMap<chrono::NaiveDate, usize> = HashMap::new();
         let mut night_owl_plays = 0usize;
         let mut early_bird_plays = 0usize;
         let all_events: Vec<&PlayEvent> = store.events.iter().collect();
@@ -1331,7 +1336,9 @@ impl Library {
         for ev in &store.events {
             if let Some(dt) = Local.timestamp_millis_opt(ev.played_at).single() {
                 events_by_ym.entry((dt.year(), dt.month())).or_default().push(ev);
-                active_days.push(dt.date_naive());
+                let day = dt.date_naive();
+                active_days.push(day);
+                *daily_counts.entry(day).or_insert(0) += 1;
                 let h = chrono::Timelike::hour(&dt);
                 if h < 5 || h >= 23 {
                     night_owl_plays += 1;
@@ -1341,10 +1348,21 @@ impl Library {
             }
         }
 
+        // Last 84 days (12 weeks) of local daily play counts, oldest first ('YYYY-MM-DD' -> count)
+        let today = local_now.date_naive();
+        let daily_plays: Vec<(String, usize)> = (0..84i64)
+            .rev()
+            .map(|days_ago| {
+                let d = today - chrono::Duration::days(days_ago);
+                let count = daily_counts.get(&d).copied().unwrap_or(0);
+                (d.format("%Y-%m-%d").to_string(), count)
+            })
+            .collect();
+
         // Listening streak calculation (consecutive local calendar days with >= 1 play)
         active_days.sort();
         active_days.dedup();
-        let (current_streak_days, longest_streak_days) = compute_streaks(&active_days, local_now.date_naive());
+        let (current_streak_days, longest_streak_days) = compute_streaks(&active_days, today);
 
         let cur_events = events_by_ym.get(&cur_ym).map(Vec::as_slice).unwrap_or(&[]);
         let recap = build_recap(month_label, cur_events, &store.songs);
@@ -1402,6 +1420,7 @@ impl Library {
             longest_streak_days,
             night_owl_plays,
             early_bird_plays,
+            daily_plays,
             most_played_songs,
             recently_added_songs,
             device_playlists,
@@ -1496,13 +1515,14 @@ fn build_recap(month_label: String, events: &[&PlayEvent], songs: &HashMap<Strin
     let mut total_plays = 0usize;
     let mut total_ms = 0i64;
     for ev in events {
+        // Anti-spam guard: ignore 0s-9s accidental skip/next-spam events
+        let active_ms = ev.play_time.max(0);
+        if active_ms < 10_000 {
+            continue;
+        }
+        total_ms += active_ms;
         *counts.entry(ev.song_id.clone()).or_insert(0) += 1;
         total_plays += 1;
-        total_ms += if ev.play_time > 0 {
-            ev.play_time
-        } else {
-            songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
-        };
     }
 
     let mut top_songs: Vec<TopSongEntry> = counts
@@ -1546,6 +1566,7 @@ fn build_recap(month_label: String, events: &[&PlayEvent], songs: &HashMap<Strin
         .into_values()
         .map(|(name, id, plays)| TopArtistEntry { name, id, plays })
         .collect();
+    let unique_artists = top_artists.len();
     top_artists.sort_by(|a, b| b.plays.cmp(&a.plays));
     top_songs.truncate(20);
     top_artists.truncate(10);
@@ -1554,6 +1575,7 @@ fn build_recap(month_label: String, events: &[&PlayEvent], songs: &HashMap<Strin
         month_label,
         plays: total_plays,
         minutes: (total_ms / 60_000) as usize,
+        unique_artists,
         top_songs,
         top_artists,
     }
@@ -1836,7 +1858,7 @@ impl Library {
                     userid: userid.to_string(),
                     song_id: ev.song_id.clone(),
                     song_json: entry.item.clone(),
-                    duration_secs: (ev.play_time / 1000).max(entry.item.duration.unwrap_or(180)).max(1),
+                    duration_secs: (ev.play_time / 1000).max(0),
                     played_at: ev.played_at,
                 });
             }
@@ -1846,6 +1868,22 @@ impl Library {
 }
 
 // a fresh id for a playlist about to be made
+pub fn local_days_remaining_in_month() -> u32 {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    let year = today.year();
+    let month = today.month();
+    let day = today.day();
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let days_in_month: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 30,
+    };
+    days_in_month.saturating_sub(day)
+}
+
 pub fn new_playlist_id() -> String {
     Uuid::new_v4().to_string()
 }

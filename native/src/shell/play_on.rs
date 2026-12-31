@@ -7,7 +7,7 @@ use crate::audio::OutputChoice;
 use crate::gfx::Color;
 use crate::theme::{bold, font, TEXT};
 use crate::ui::{col, icon, id, id_at, row, text, El, Id, Ui};
-use crate::widgets::hover;
+use crate::widgets::{hover, text_field, TextFieldOpts};
 use cadenza_core::link::DeviceView;
 
 const MUTED: Color = Color::WHITE.with_alpha(0.56);
@@ -20,6 +20,7 @@ const OUTPUTS_EVERY: f32 = 4.0;
 pub(crate) struct PlayOnUi {
     outputs: Vec<OutputChoice>,
     asked_at: Option<f32>,
+    jam_join_open: bool,
 }
 
 impl Shell {
@@ -51,6 +52,35 @@ fn targets(shell: &Shell) -> Vec<DeviceView> {
 pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
     if ui.clicked(id("sheet-back")) {
         shell.sheet.step_back();
+        return;
+    }
+    if ui.clicked(id("po-jam-host")) {
+        shell.play_on.jam_join_open = false;
+        shell.jam_host_now();
+        return;
+    }
+    if ui.clicked(id("po-jam-join")) {
+        shell.play_on.jam_join_open = !shell.play_on.jam_join_open;
+        return;
+    }
+    if ui.clicked(id("po-jam-submit")) {
+        let code = shell.jam.join_input.clone();
+        shell.jam_join_code(&code);
+        if shell.jam.is_active() {
+            shell.play_on.jam_join_open = false;
+            shell.jam.join_input.clear();
+        }
+        return;
+    }
+    if ui.clicked(id("po-jam-copy")) {
+        if let Some(code) = shell.jam.room_code.clone() {
+            let _ = crate::system::copy_text(code.clone());
+            shell.toast(format!("Copied Jam code {code}."));
+        }
+        return;
+    }
+    if ui.clicked(id("po-jam-leave")) {
+        shell.jam_leave();
         return;
     }
     if ui.clicked(id("po-out-auto")) {
@@ -187,17 +217,140 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
         body.push(list);
     }
     // which of this computer's speakers / headphones it plays on
+    // Listen Together (Jam Mode) — Host or Join a 6-character room code
+    {
+        let accent = crate::theme::accent();
+        let beta_pill = row()
+            .px(6.0)
+            .py(1.5)
+            .radius(5.0)
+            .bg(accent.with_alpha(0.18))
+            .child(text("BETA", bold(9.5, accent)));
+        let jam_header = col()
+            .w_full()
+            .gap(2.0)
+            .px(4.0)
+            .margin(4.0, 0.0, 0.0, 0.0)
+            .child(
+                row()
+                    .gap(7.0)
+                    .align_center()
+                    .child(text("Listen Together (Jam)", bold(12.5, TEXT)))
+                    .child(beta_pill),
+            )
+            .child(text("Beta: may have slight sync delay on pause or seek.", font(11.0, MUTED)));
+        body.push(jam_header);
+        let mut jam_card = col().w_full().radius(16.0).bg(TILE).clip();
+        if shell.jam.is_active() {
+            let code = shell.jam.room_code.clone().unwrap_or_default();
+            let count = shell.jam.listener_count.max(1);
+            let role_label = if shell.jam.is_host() {
+                format!("Hosting Jam · {code} · {count} listening")
+            } else {
+                let host = if shell.jam.host_name.is_empty() { "Host" } else { shell.jam.host_name.as_str() };
+                format!("Joined Jam · {code} ({host}) · {count} listening")
+            };
+            let detail = if shell.jam.is_host() {
+                "Click to copy room code for friends".to_string()
+            } else {
+                shell
+                    .jam
+                    .synced_song
+                    .as_ref()
+                    .map(|s| format!("Synced: {} · {}", s.title, s.artist_names()))
+                    .unwrap_or_else(|| "Syncing playback with host...".to_string())
+            };
+            jam_card = jam_card
+                .child(place_row(ui, id("po-jam-copy"), "radio", role_label, detail, true, true))
+                .child(place_row(
+                    ui,
+                    id("po-jam-leave"),
+                    "close",
+                    if shell.jam.is_host() { "End Jam".into() } else { "Leave Jam".into() },
+                    "Return to solo listening".into(),
+                    false,
+                    true,
+                ));
+        } else {
+            let join_open = shell.play_on.jam_join_open;
+            jam_card = jam_card
+                .child(place_row(
+                    ui,
+                    id("po-jam-host"),
+                    "radio",
+                    "Host a Jam".into(),
+                    "Create a 6-char room code & copy to clipboard".into(),
+                    false,
+                    true,
+                ))
+                .child(place_row(
+                    ui,
+                    id("po-jam-join"),
+                    "link",
+                    "Join Jam".into(),
+                    if join_open { "Enter a friend's 6-character code below".into() } else { "Enter a friend's 6-character room code".into() },
+                    join_open,
+                    true,
+                ));
+            if join_open {
+                let (field, _, submitted) = text_field(
+                    ui,
+                    id("po-jam-input"),
+                    &mut shell.jam.join_input,
+                    TextFieldOpts {
+                        placeholder: "Enter Jam code (e.g. K7P9Q2)",
+                        max_len: 64,
+                        height: 36.0,
+                        radius: 10.0,
+                        bg: Some(Color::WHITE.with_alpha(0.08)),
+                        ..TextFieldOpts::default()
+                    },
+                );
+                if submitted && !shell.jam.join_input.trim().is_empty() {
+                    let code = shell.jam.join_input.clone();
+                    shell.jam_join_code(&code);
+                    if shell.jam.is_active() {
+                        shell.play_on.jam_join_open = false;
+                        shell.jam.join_input.clear();
+                    }
+                }
+                let join_lit = hover(ui, id("po-jam-submit"));
+                let join_btn = row()
+                    .id(id("po-jam-submit"))
+                    .h(36.0)
+                    .px(14.0)
+                    .radius(10.0)
+                    .align_center()
+                    .bg(accent.with_alpha(0.85 + 0.15 * join_lit))
+                    .child(text("Join", bold(12.5, Color::hex(0x0B0E14))));
+                jam_card = jam_card.child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .pad(2.0, 12.0, 12.0, 12.0)
+                        .gap(8.0)
+                        .align_center()
+                        .child(col().grow(1.0).min_w(0.0).child(field))
+                        .child(join_btn),
+                );
+            }
+        }
+        body.push(jam_card);
+    }
+
     if speakers {
         body.push(section("Output device"));
         body.push(speaker_list(shell, ui));
     }
 
     let volume_h = if steered.as_ref().is_some_and(|(_, _, says)| !says) { 0.0 } else { 108.0 };
+    let jam_input_h = if !shell.jam.is_active() && shell.play_on.jam_join_open { 50.0 } else { 0.0 };
+    let jam_h = 54.0 + ROW_H * 2.0 + jam_input_h;
     let total_targets = devices.len() + cloud_devs.len();
     let devices_h = if show_connect_section { 54.0 + ROW_H * (total_targets + 1) as f32 } else { 0.0 };
     let speakers_h = if speakers { 34.0 + ROW_H * (shell.play_on.outputs.len() + 1) as f32 } else { 0.0 };
     let body_gaps = body.len().saturating_sub(1) as f32 * 10.0;
-    let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + devices_h + speakers_h + body_gaps;
+    let ph = 32.0 + if show_back { 46.0 } else { 0.0 } + volume_h + jam_h + devices_h + speakers_h + body_gaps;
     (body, ph)
 }
 

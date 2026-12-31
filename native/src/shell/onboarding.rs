@@ -9,9 +9,9 @@
 
 use super::profiles::load_avatar_file;
 use super::settings_prefs::{
-    animations_enabled, ensure_profile_card_meta, liquid_glass_enabled, pref_bool, pref_str, profile_avatar_path,
-    profile_joined_label, profile_name, set_pref, square_player, taste_artists, taste_genres, video_captions_enabled,
-    video_quality_pref,
+    animations_enabled, ensure_profile_card_meta, followed_artists, liquid_glass_enabled, pref_bool, pref_str,
+    profile_avatar_path, profile_joined_label, profile_name, set_followed_artists, set_pref, square_player,
+    taste_artists, taste_genres, video_captions_enabled, video_quality_pref,
 };
 use super::Shell;
 use crate::backend::Backend;
@@ -200,6 +200,11 @@ impl OnboardingUi {
         self.starters_requested = false;
         self.picked_genres = taste_genres(settings);
         self.picked_artists = taste_artists(settings);
+        for fa in followed_artists(settings) {
+            if !self.picked_artists.iter().any(|x| x.eq_ignore_ascii_case(&fa)) {
+                self.picked_artists.push(fa);
+            }
+        }
         self.sync_profile_from_settings(settings);
     }
 
@@ -1180,7 +1185,24 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         },
     );
     let q_trim = shell.onboarding.artist_query.trim().to_string();
-    if (edited || submitted) && q_trim.len() >= 2 && q_trim != shell.onboarding.last_artist_query {
+    let can_add_typed = !q_trim.is_empty()
+        && !shell
+            .onboarding
+            .picked_artists
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&q_trim));
+    if (submitted || ui.clicked(id("ob-artist-add-typed"))) && can_add_typed {
+        shell.onboarding.picked_artists.push(q_trim.clone());
+        let mut followed = followed_artists(&shell.settings);
+        if !followed.iter().any(|x| x.eq_ignore_ascii_case(&q_trim)) {
+            followed.insert(0, q_trim.clone());
+            set_followed_artists(&mut shell.settings, followed);
+            shell.backend.update_settings(shell.settings.clone());
+        }
+        shell.onboarding.artist_query.clear();
+        shell.onboarding.last_artist_query.clear();
+        shell.onboarding.artist_results.clear();
+    } else if (edited || submitted) && q_trim.len() >= 2 && q_trim != shell.onboarding.last_artist_query {
         shell.onboarding.last_artist_query = q_trim.clone();
         shell.backend.onboarding_artist_search(q_trim.clone());
     } else if q_trim.is_empty() {
@@ -1188,6 +1210,7 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
         shell.onboarding.artist_results.clear();
     }
 
+    let q_trim = shell.onboarding.artist_query.trim().to_string();
     let candidates: Vec<(String, String)> = if !q_trim.is_empty() && !shell.onboarding.artist_results.is_empty() {
         shell.onboarding.artist_results.clone()
     } else if !q_trim.is_empty() {
@@ -1228,6 +1251,13 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
             let artists = shell.onboarding.picked_artists.clone();
             set_pref(&mut shell.settings, &["taste", "genres"], json!(genres));
             set_pref(&mut shell.settings, &["taste", "artists"], json!(artists));
+            let mut merged_followed = followed_artists(&shell.settings);
+            for a in &artists {
+                if !merged_followed.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                    merged_followed.push(a.clone());
+                }
+            }
+            set_followed_artists(&mut shell.settings, merged_followed);
             shell.backend.update_settings(shell.settings.clone());
             shell.onboarding.taste_seeded = false;
             shell.backend.seed_taste(genres, artists, shell.settings.hide_explicit);
@@ -1314,6 +1344,36 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
     let px = if mobile { 18.0 } else { (full.w * 0.08).clamp(36.0, 96.0) };
     let top_p = if mobile { shell.insets.top + 14.0 } else { 44.0 };
     let bot_p = if mobile { shell.insets.bottom + 18.0 } else { 34.0 };
+    let add_typed_btn = (!q_trim.is_empty()
+        && !shell
+            .onboarding
+            .picked_artists
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&q_trim)))
+    .then(|| {
+        let me = id("ob-artist-add-typed");
+        let h = hover(ui, me);
+        let p = bounce(ui, me, 1.03, 0.96);
+        row()
+            .id(me)
+            .h(40.0)
+            .px(14.0)
+            .gap(6.0)
+            .radius(11.0)
+            .center()
+            .no_shrink()
+            .bg(acc.with_alpha(0.18 + 0.10 * h))
+            .stroke(1.0, acc.with_alpha(0.55 + 0.25 * h))
+            .scale(p)
+            .child(icon("plus", 13.0, acc))
+            .child(text(format!("Add \u{201c}{q_trim}\u{201d}"), bold(12.5, TEXT).lines(1)))
+    });
+    let search_bar = row()
+        .w_full()
+        .gap(10.0)
+        .align_center()
+        .child(div().w_full().max_w(400.0).child(search_field))
+        .child_opt(add_typed_btn);
     let mut content = col()
         .w_full()
         .max_w(880.0)
@@ -1322,9 +1382,9 @@ fn draw_artists(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
             col()
                 .gap(4.0)
                 .child(text("Choose artists you love", bold(if mobile { 25.0 } else { 32.0 }, TEXT).tracking(-0.03)))
-                .child(text("Pick any artists you listen to — search for anyone and add as many as you want.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY))),
+                .child(text("Pick any artists you listen to — search for anyone and add them directly to your taste & followed artists.", font(if mobile { 13.0 } else { 14.0 }, TEXT_SECONDARY))),
         )
-        .child(div().w_full().max_w(400.0).child(search_field));
+        .child(search_bar);
     if !shell.onboarding.picked_artists.is_empty() {
         content = content.child(picked_strip);
     }

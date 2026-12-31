@@ -163,6 +163,16 @@ pub enum Reply {
         payload: serde_json::Value,
         clock_offset_ms: i64,
     },
+    JamRoom {
+        code: String,
+        session: Option<cadenza_core::supabase::LiveSession>,
+        listener_count: Option<usize>,
+    },
+    JamSignal {
+        code: String,
+        kind: String,
+        device_id: String,
+    },
 }
 
 // what came back from the profile list, either the list after a change, a passcode check, or a problem
@@ -310,6 +320,8 @@ enum Request {
     DownloadPlaylist { songs: Vec<SongItem>, name: String, high_quality: bool },
     RemovePlaylistDownloads { songs: Vec<SongItem>, name: String },
     DownloadedIds,
+    ImportPlaylistLink { url: String },
+    SaveAlbumToPlaylists { browse_id: String, title: String },
     ToggleLike(SongItem),
     Playlist(PlaylistEdit),
     RecordPlay { song: SongItem, at: i64 },
@@ -345,6 +357,12 @@ enum Request {
     LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
     LinkHandOver { id: String, songs: Vec<SongItem>, index: usize, position: f64 },
     LinkUpdatePlayer(PlayerMirror),
+    JamConnect { code: String },
+    JamDisconnect,
+    JamDelete { code: String },
+    JamSignal { code: String, payload: serde_json::Value },
+    JamPush { code: String, session: cadenza_core::supabase::LiveSession, listener_count: usize },
+    JamPull { code: String },
     NowPlaying(Accounts, Listen),
     Scrobble(Accounts, Listen),
     LastfmConnect { key: String, secret: String },
@@ -614,6 +632,7 @@ tokio::spawn(async move {
                         let lib_rt = library.clone();
                         let http_rt = innertube.http.clone();
                         let lib_out_rt = lib_outgoing.clone();
+                        let out_rt = outgoing.clone();
                         let wk_rt = wake.clone();
                         tokio::spawn(async move {
                             let mut ticker = tokio::time::interval(Duration::from_secs(12));
@@ -628,11 +647,76 @@ tokio::spawn(async move {
                                 let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) else {
                                     continue;
                                 };
-                                let (pl_res, lk_res, hist_res) = tokio::join!(
+                                let (pl_res, lk_res, hist_res, followed_res, badges_res) = tokio::join!(
                                     cadenza_core::supabase::fetch_cloud_playlists(&http_rt, &cfg, &uid),
                                     cadenza_core::supabase::fetch_cloud_liked(&http_rt, &cfg, &uid),
                                     cadenza_core::supabase::fetch_cloud_history(&http_rt, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_followed_artists(&http_rt, &cfg, &uid),
+                                    cadenza_core::supabase::fetch_unlocked_badges(&http_rt, &cfg, &uid),
                                 );
+                                // Sync followed artists cleanly with Supabase
+                                if let Ok(remote_opt) = followed_res {
+                                    let local_followed = crate::shell::settings_prefs::followed_artists(&s);
+                                    if let Some(remote_followed) = remote_opt {
+                                        if remote_followed != local_followed {
+                                            let mut next_s = lib_rt.get_settings().await;
+                                            crate::shell::settings_prefs::set_followed_artists(&mut next_s, remote_followed);
+                                            let saved_s = lib_rt.update_settings(next_s).await;
+                                            let _ = out_rt.send(Reply::Settings(saved_s));
+                                            wk_rt();
+                                        }
+                                    } else if !local_followed.is_empty() {
+                                        let _ = cadenza_core::supabase::upsert_followed_artists(&http_rt, &cfg, &uid, &local_followed).await;
+                                    }
+                                }
+                                // Sync permanently unlocked badges (monotonic union across Mobile & Desktop)
+                                if let Ok(remote_badges) = badges_res {
+                                    let cur_s = lib_rt.get_settings().await;
+                                    let cur_snap = lib_rt.snapshot().await;
+                                    let local_synced = crate::shell::settings_prefs::unlocked_badges(&cur_s);
+                                    let has_dc = cur_s
+                                        .prefs
+                                        .pointer("/integrations/discord/account")
+                                        .is_some_and(|v| !v.is_null())
+                                        || !cur_s
+                                            .prefs
+                                            .pointer("/integrations/discord/accessToken")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .is_empty();
+                                    let uses_lossless = cur_s.audio_quality == "lossless";
+                                    let f_cnt = crate::shell::settings_prefs::followed_artists(&cur_s).len();
+                                    let eval = crate::shell::stats::evaluate_badges(
+                                        &cur_snap,
+                                        true,
+                                        has_dc,
+                                        uses_lossless,
+                                        f_cnt,
+                                        0,
+                                        &local_synced,
+                                    );
+                                    let mut union: std::collections::BTreeSet<String> = remote_badges.iter().cloned().collect();
+                                    for b in &local_synced {
+                                        union.insert(b.clone());
+                                    }
+                                    for b in eval {
+                                        if b.unlocked {
+                                            union.insert(b.id.to_string());
+                                        }
+                                    }
+                                    let merged_vec: Vec<String> = union.into_iter().collect();
+                                    if merged_vec != local_synced {
+                                        let mut next_s = lib_rt.get_settings().await;
+                                        crate::shell::settings_prefs::set_unlocked_badges(&mut next_s, merged_vec.clone());
+                                        let saved_s = lib_rt.update_settings(next_s).await;
+                                        let _ = out_rt.send(Reply::Settings(saved_s));
+                                        wk_rt();
+                                    }
+                                    let remote_set: std::collections::BTreeSet<String> = remote_badges.into_iter().collect();
+                                    if merged_vec.iter().any(|id| !remote_set.contains(id)) {
+                                        let _ = cadenza_core::supabase::upsert_unlocked_badges(&http_rt, &cfg, &uid, &merged_vec).await;
+                                    }
+                                }
                                 let mut snap_opt = None;
                                 if let (Ok(cloud_pl), Ok(cloud_lk)) = (pl_res, lk_res) {
                                     snap_opt = Some(lib_rt.merge_cloud_account(cloud_pl, cloud_lk).await);
@@ -770,8 +854,18 @@ tokio::spawn(async move {
                     }
 
                     let lossless_cache: LosslessCache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+                    let jam_ws: Arc<
+                        tokio::sync::Mutex<
+                            Option<(
+                                String,
+                                tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+                                tokio::task::JoinHandle<()>,
+                            )>,
+                        >,
+                    > = Arc::new(tokio::sync::Mutex::new(None));
                     while let Some(request) = incoming.recv().await {
                         let connect_ws_tx = connect_ws_tx.clone();
+                        let jam_ws = jam_ws.clone();
                         let mods = mods.clone();
                         let scrobble_queue = scrobble_queue.clone();
                         let translate_cache = translate_cache.clone();
@@ -1414,6 +1508,28 @@ tokio::spawn(async move {
                                         .unwrap_or_default();
                                     Some(Reply::DownloadedIds(ids))
                                 }
+                                Request::ImportPlaylistLink { url } => {
+                                    let it = innertube.clone();
+                                    let lib = library.clone();
+                                    let lib_out = lib_outgoing.clone();
+                                    let out = outgoing.clone();
+                                    let wk = wake.clone();
+                                    tokio::spawn(async move {
+                                        import_shared_playlist_link(it, lib, lib_out, out, wk, url).await;
+                                    });
+                                    None
+                                }
+                                Request::SaveAlbumToPlaylists { browse_id, title } => {
+                                    let it = innertube.clone();
+                                    let lib = library.clone();
+                                    let lib_out = lib_outgoing.clone();
+                                    let out = outgoing.clone();
+                                    let wk = wake.clone();
+                                    tokio::spawn(async move {
+                                        save_album_to_playlists(it, lib, lib_out, out, wk, browse_id, title).await;
+                                    });
+                                    None
+                                }
                                 Request::DownloadSong { song, high_quality } => {
                                     let song_id = song.id.clone();
                                     let title = song.title.clone();
@@ -1768,6 +1884,20 @@ tokio::spawn(async move {
                                 Request::UpdateSettings(settings) => {
                                     let prev = library.get_settings().await;
                                     let saved = library.update_settings(settings).await;
+                                    // Sync followed artists to Supabase whenever changed
+                                    let prev_followed = crate::shell::settings_prefs::followed_artists(&prev);
+                                    let next_followed = crate::shell::settings_prefs::followed_artists(&saved);
+                                    if next_followed != prev_followed {
+                                        let uid = crate::shell::settings_prefs::registered_id(&saved);
+                                        if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&saved) {
+                                            if !uid.is_empty() {
+                                                let http_f = innertube.http.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = cadenza_core::supabase::upsert_followed_artists(&http_f, &cfg, &uid, &next_followed).await;
+                                                });
+                                            }
+                                        }
+                                    }
                                     // a phone this computer steers takes the change too, without holding up the save
                                     let hub = link.clone();
                                     tokio::spawn(async move { hub.follow_settings().await });
@@ -2679,6 +2809,146 @@ tokio::spawn(async move {
                                     let _ = connect_ws_tx.send(payload);
                                     None
                                 }
+                                Request::JamConnect { code } => {
+                                    let s = library.get_settings().await;
+                                    if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) {
+                                        // Auto-prune stale (>2h) abandoned Jam rows in background
+                                        let http_prune = innertube.http.clone();
+                                        let cfg_prune = cfg.clone();
+                                        tokio::spawn(async move {
+                                            let now_ms = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_millis() as i64)
+                                                .unwrap_or(0);
+                                            if now_ms > cadenza_core::supabase::JAM_STALE_TIMEOUT_MS {
+                                                let _ = cadenza_core::supabase::jam_prune_stale(
+                                                    &http_prune,
+                                                    &cfg_prune,
+                                                    now_ms - cadenza_core::supabase::JAM_STALE_TIMEOUT_MS,
+                                                )
+                                                .await;
+                                            }
+                                        });
+                                        let mut guard = jam_ws.lock().await;
+                                        if let Some((_, _, old_handle)) = guard.take() {
+                                            old_handle.abort();
+                                        }
+                                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+                                        let code_bg = code.clone();
+                                        let out_j = outgoing.clone();
+                                        let wk_j = wake.clone();
+                                        let handle = tokio::spawn(async move {
+                                            loop {
+                                                let code_cb = code_bg.clone();
+                                                let out_cb = out_j.clone();
+                                                let wk_cb = wk_j.clone();
+                                                let _ = cadenza_core::supabase::run_realtime_jam(
+                                                    &cfg,
+                                                    &code_bg,
+                                                    &mut rx,
+                                                    move |payload| {
+                                                        let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                                                        if kind == "jam_ended" {
+                                                            if out_cb.send(Reply::JamRoom { code: code_cb.clone(), session: None, listener_count: None }).is_ok() {
+                                                                wk_cb();
+                                                            }
+                                                        } else if kind == "jam_hello" || kind == "jam_bye" {
+                                                            let did = payload.get("device_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                            if out_cb.send(Reply::JamSignal { code: code_cb.clone(), kind: kind.to_string(), device_id: did }).is_ok() {
+                                                                wk_cb();
+                                                            }
+                                                        } else {
+                                                            let lc = payload.get("listener_count").and_then(|v| v.as_u64()).map(|n| n as usize);
+                                                            if let Ok(sess) = serde_json::from_value::<cadenza_core::supabase::LiveSession>(payload) {
+                                                                if out_cb.send(Reply::JamRoom { code: code_cb.clone(), session: Some(sess), listener_count: lc }).is_ok() {
+                                                                    wk_cb();
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                )
+                                                .await;
+                                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                            }
+                                        });
+                                        *guard = Some((code, tx, handle));
+                                    }
+                                    None
+                                }
+                                Request::JamDisconnect => {
+                                    let mut guard = jam_ws.lock().await;
+                                    if let Some((_, _, old_handle)) = guard.take() {
+                                        old_handle.abort();
+                                    }
+                                    None
+                                }
+                                Request::JamDelete { code } => {
+                                    let old_ws = {
+                                        let mut guard = jam_ws.lock().await;
+                                        if let Some((_, ref tx, _)) = *guard {
+                                            let _ = tx.send(serde_json::json!({ "kind": "jam_ended" }));
+                                        }
+                                        guard.take()
+                                    };
+                                    let s = library.get_settings().await;
+                                    let cfg_opt = crate::shell::settings_prefs::supabase_config(&s);
+                                    let http_j = innertube.http.clone();
+                                    tokio::spawn(async move {
+                                        if let Some((_, _, handle)) = old_ws {
+                                            tokio::time::sleep(Duration::from_millis(90)).await;
+                                            handle.abort();
+                                        }
+                                        if let Some(cfg) = cfg_opt {
+                                            let _ = cadenza_core::supabase::jam_delete_room(&http_j, &cfg, &code).await;
+                                        }
+                                    });
+                                    None
+                                }
+                                Request::JamSignal { code, payload } => {
+                                    let guard = jam_ws.lock().await;
+                                    if let Some((ref active_code, ref tx, _)) = *guard {
+                                        if active_code == &code {
+                                            let _ = tx.send(payload);
+                                        }
+                                    }
+                                    None
+                                }
+                                Request::JamPush { code, session, listener_count } => {
+                                    if let Ok(mut val) = serde_json::to_value(&session) {
+                                        if let serde_json::Value::Object(ref mut map) = val {
+                                            map.insert("listener_count".to_string(), serde_json::json!(listener_count.max(1)));
+                                        }
+                                        let guard = jam_ws.lock().await;
+                                        if let Some((ref active_code, ref tx, _)) = *guard {
+                                            if active_code == &code {
+                                                let _ = tx.send(val);
+                                            }
+                                        }
+                                    }
+                                    let s = library.get_settings().await;
+                                    if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) {
+                                        let http_j = innertube.http.clone();
+                                        tokio::spawn(async move {
+                                            let _ = cadenza_core::supabase::jam_upsert_room(&http_j, &cfg, &code, &session).await;
+                                        });
+                                    }
+                                    None
+                                }
+                                Request::JamPull { code } => {
+                                    let s = library.get_settings().await;
+                                    if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) {
+                                        let http_j = innertube.http.clone();
+                                        let out_j = outgoing.clone();
+                                        let wk_j = wake.clone();
+                                        tokio::spawn(async move {
+                                            if let Ok(session) = cadenza_core::supabase::jam_fetch_room(&http_j, &cfg, &code).await {
+                                                let _ = out_j.send(Reply::JamRoom { code, session, listener_count: None });
+                                                wk_j();
+                                            }
+                                        });
+                                    }
+                                    None
+                                }
                                 Request::McpRestart => {
                                     let current = library.get_settings().await;
                                     mcp_host.lock().await.stop();
@@ -3045,6 +3315,30 @@ tokio::spawn(async move {
         let _ = self.requests.send(Request::ConnectBroadcast(payload));
     }
 
+    pub fn jam_connect(&self, code: String) {
+        let _ = self.requests.send(Request::JamConnect { code });
+    }
+
+    pub fn jam_disconnect(&self) {
+        let _ = self.requests.send(Request::JamDisconnect);
+    }
+
+    pub fn jam_delete(&self, code: String) {
+        let _ = self.requests.send(Request::JamDelete { code });
+    }
+
+    pub fn jam_signal(&self, code: String, payload: serde_json::Value) {
+        let _ = self.requests.send(Request::JamSignal { code, payload });
+    }
+
+    pub fn jam_push(&self, code: String, session: cadenza_core::supabase::LiveSession, listener_count: usize) {
+        let _ = self.requests.send(Request::JamPush { code, session, listener_count });
+    }
+
+    pub fn jam_pull(&self, code: String) {
+        let _ = self.requests.send(Request::JamPull { code });
+    }
+
     pub fn listenbrainz_check(&self, token: String) {
         let _ = self.requests.send(Request::ListenbrainzCheck(token));
     }
@@ -3209,6 +3503,14 @@ tokio::spawn(async move {
 
     pub fn downloaded_ids(&self) {
         let _ = self.requests.send(Request::DownloadedIds);
+    }
+
+    pub fn import_playlist_link(&self, url: String) {
+        let _ = self.requests.send(Request::ImportPlaylistLink { url });
+    }
+
+    pub fn save_album_to_playlists(&self, browse_id: String, title: String) {
+        let _ = self.requests.send(Request::SaveAlbumToPlaylists { browse_id, title });
     }
 
     pub fn upgrade_lossless(&self, song: SongItem) {
@@ -3814,6 +4116,474 @@ fn percent_decode_simple(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+async fn save_album_to_playlists(
+    innertube: Arc<InnerTube>,
+    library: Arc<Library>,
+    lib_outgoing: mpsc::Sender<LibraryReply>,
+    outgoing: mpsc::Sender<Reply>,
+    wake: Wake,
+    browse_id: String,
+    title: String,
+) {
+    let snap = library.snapshot().await;
+    if snap.playlists.iter().any(|p| p.name.trim().eq_ignore_ascii_case(title.trim())) {
+        let _ = outgoing.send(Reply::Toast(format!("\u{201c}{title}\u{201d} is already in your Playlists.")));
+        wake();
+        return;
+    }
+    match innertube.album(&browse_id).await {
+        Ok(page) if !page.songs.is_empty() => {
+            let name = if page.album.title.trim().is_empty() {
+                title.clone()
+            } else {
+                page.album.title.clone()
+            };
+            let cover = (!page.album.thumbnail.trim().is_empty()).then_some(page.album.thumbnail.clone());
+            let count = page.songs.len();
+            create_imported_playlist(
+                &innertube,
+                &library,
+                &lib_outgoing,
+                &outgoing,
+                &wake,
+                name.clone(),
+                Some("Saved from Artist Album".to_string()),
+                cover,
+                page.songs,
+                format!("Saved \u{201c}{name}\u{201d} ({count} tracks) to Playlists."),
+            )
+            .await;
+        }
+        _ => {
+            let _ = outgoing.send(Reply::Toast(format!("Couldn't save \u{201c}{title}\u{201d} right now.")));
+            wake();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_imported_playlist(
+    innertube: &Arc<InnerTube>,
+    library: &Library,
+    lib_outgoing: &mpsc::Sender<LibraryReply>,
+    outgoing: &mpsc::Sender<Reply>,
+    wake: &Wake,
+    name: String,
+    description: Option<String>,
+    cover_url: Option<String>,
+    songs: Vec<SongItem>,
+    toast_msg: String,
+) {
+    let pid = cadenza_core::library::new_playlist_id();
+    library.create_playlist(pid.clone(), name, description, None).await;
+    if !songs.is_empty() {
+        library.add_all_to_playlist(songs, &pid).await;
+    }
+    let saved_cover = if let Some(url) = cover_url.as_deref().filter(|u| u.starts_with("http")) {
+        download_and_save_cover(&innertube.http, &library.covers_dir(), &pid, url).await
+    } else {
+        None
+    };
+    library.set_playlist_cover(&pid, Some(saved_cover.unwrap_or_else(|| "bd".to_string()))).await;
+    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
+        wake();
+    }
+    let s = library.get_settings().await;
+    let uid = crate::shell::settings_prefs::registered_id(&s);
+    if !uid.is_empty() {
+        if let Some(cfg) = crate::shell::settings_prefs::supabase_config(&s) {
+            if let Some(cp) = library.export_cloud_playlist(&uid, &pid).await {
+                let http = innertube.http.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = cadenza_core::supabase::upsert_cloud_playlist(&http, &cfg, &cp).await {
+                        crate::diag::log(&format!("[cloud] imported playlist sync {}: {e}", cp.id));
+                    }
+                });
+            }
+        }
+    }
+    let _ = outgoing.send(Reply::Toast(toast_msg));
+    wake();
+}
+
+async fn import_shared_playlist_link(
+    innertube: Arc<InnerTube>,
+    library: Arc<Library>,
+    lib_outgoing: mpsc::Sender<LibraryReply>,
+    outgoing: mpsc::Sender<Reply>,
+    wake: Wake,
+    raw_url: String,
+) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    // 1. Cadenza share links: https://cxshcolu.me/cadenza?pl=...&ids=... or cadenza://playlist?...
+    if trimmed.starts_with("cadenza://") || trimmed.contains("cxshcolu.me/cadenza") || trimmed.contains("ids=") && trimmed.contains("pl=") {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            let mut pl_name = String::new();
+            let mut raw_ids = String::new();
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "pl" | "name" | "title" => pl_name = v.into_owned(),
+                    "ids" | "tracks" => raw_ids = v.into_owned(),
+                    _ => {}
+                }
+            }
+            let ids: Vec<String> = raw_ids
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(60)
+                .collect();
+            if !ids.is_empty() {
+                let name = if pl_name.trim().is_empty() {
+                    "Shared Playlist".to_string()
+                } else {
+                    pl_name.trim().to_string()
+                };
+                let mut songs: Vec<SongItem> = Vec::with_capacity(ids.len());
+                for chunk in ids.chunks(4) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for (idx, vid) in chunk.iter().cloned().enumerate() {
+                        let it = innertube.clone();
+                        set.spawn(async move {
+                            let ep = WatchEndpoint { video_id: Some(vid.clone()), playlist_id: None, params: None, index: None };
+                            if let Ok(next) = it.next(ep, None).await {
+                                if let Some(found) = next.items.into_iter().find(|s| s.id == vid) {
+                                    return (idx, Some(found));
+                                }
+                            }
+                            if let Ok(res) = it.search(&vid, "songs").await {
+                                if let Some(YTItem::Song(s)) = res.items.into_iter().find(|i| matches!(i, YTItem::Song(_))) {
+                                    return (idx, Some(s));
+                                }
+                            }
+                            (idx, None)
+                        });
+                    }
+                    let mut batch: Vec<(usize, Option<SongItem>)> = Vec::new();
+                    while let Some(Ok(item)) = set.join_next().await {
+                        batch.push(item);
+                    }
+                    batch.sort_by_key(|(idx, _)| *idx);
+                    for (_, s) in batch {
+                        if let Some(song) = s {
+                            if !songs.iter().any(|x| x.id == song.id) {
+                                songs.push(song);
+                            }
+                        }
+                    }
+                }
+                if songs.is_empty() {
+                    let _ = outgoing.send(Reply::Toast("Couldn't resolve tracks from that Cadenza share link.".into()));
+                    wake();
+                } else {
+                    let count = songs.len();
+                    let cover = songs.first().map(|s| s.thumbnail.clone()).filter(|u| !u.is_empty());
+                    create_imported_playlist(
+                        &innertube,
+                        &library,
+                        &lib_outgoing,
+                        &outgoing,
+                        &wake,
+                        name.clone(),
+                        Some("Imported from Cadenza share link".into()),
+                        cover,
+                        songs,
+                        format!("Imported \u{201c}{name}\u{201d} ({count} tracks) to Library."),
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+    }
+
+    // 2. Spotify public playlist / album / track links
+    if let Some(sp_link) = cadenza_core::integrations::spotify::parse_spotify_link(trimmed) {
+        match cadenza_core::integrations::spotify::fetch_public_link(&innertube.http, &sp_link).await {
+            Ok(col) => {
+                let mut matched: Vec<SongItem> = Vec::with_capacity(col.tracks.len());
+                for chunk in col.tracks.chunks(4) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for (idx, tr) in chunk.iter().cloned().enumerate() {
+                        let it = innertube.clone();
+                        set.spawn(async move { (idx, cadenza_core::integrations::spotify::match_track(&it, &tr).await) });
+                    }
+                    let mut batch: Vec<(usize, Option<SongItem>)> = Vec::new();
+                    while let Some(Ok(item)) = set.join_next().await {
+                        batch.push(item);
+                    }
+                    batch.sort_by_key(|(idx, _)| *idx);
+                    for (_, found) in batch {
+                        if let Some(song) = found {
+                            if !matched.iter().any(|x| x.id == song.id) {
+                                matched.push(song);
+                            }
+                        }
+                    }
+                }
+                if matched.is_empty() {
+                    let _ = outgoing.send(Reply::Toast("Couldn't match tracks from that Spotify link.".into()));
+                    wake();
+                } else {
+                    let count = matched.len();
+                    let name = col.name;
+                    create_imported_playlist(
+                        &innertube,
+                        &library,
+                        &lib_outgoing,
+                        &outgoing,
+                        &wake,
+                        name.clone(),
+                        col.description.or_else(|| Some("Imported from Spotify".into())),
+                        col.cover_url,
+                        matched,
+                        format!("Imported \u{201c}{name}\u{201d} ({count} tracks) from Spotify."),
+                    )
+                    .await;
+                }
+            }
+            Err(e) => {
+                let _ = outgoing.send(Reply::Toast(e));
+                wake();
+            }
+        }
+        return;
+    }
+
+    // 3. YouTube / YouTube Music playlist URLs (?list=...)
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        if host.contains("youtube.com") || host.contains("youtu.be") {
+            let list_id: Option<String> = parsed
+                .query_pairs()
+                .find_map(|(k, v)| (k == "list" && !v.trim().is_empty()).then(|| v.into_owned()));
+            if let Some(list_id) = list_id {
+                match innertube.playlist(&list_id).await {
+                    Ok(page) if !page.songs.is_empty() => {
+                        let name = if page.playlist.title.trim().is_empty() {
+                            "YouTube Playlist".to_string()
+                        } else {
+                            page.playlist.title.clone()
+                        };
+                        let desc = page
+                            .playlist
+                            .author
+                            .map(|a| format!("Imported from YouTube · {a}"))
+                            .or_else(|| Some("Imported from YouTube".into()));
+                        let count = page.songs.len();
+                        create_imported_playlist(
+                            &innertube,
+                            &library,
+                            &lib_outgoing,
+                            &outgoing,
+                            &wake,
+                            name.clone(),
+                            desc,
+                            page.playlist.thumbnail,
+                            page.songs,
+                            format!("Imported \u{201c}{name}\u{201d} ({count} tracks) from YouTube."),
+                        )
+                        .await;
+                    }
+                    _ => {
+                        let _ = outgoing.send(Reply::Toast("Couldn't load that YouTube playlist. Make sure it's public or unlisted.".into()));
+                        wake();
+                    }
+                }
+                return;
+            }
+        }
+
+        // 4. Apple Music public playlists / albums (music.apple.com)
+        if host.contains("music.apple.com") {
+            match fetch_apple_music_public(&innertube.http, trimmed).await {
+                Ok((name, cover_url, tracks)) => {
+                    let mut matched: Vec<SongItem> = Vec::with_capacity(tracks.len());
+                    for chunk in tracks.chunks(4) {
+                        let mut set = tokio::task::JoinSet::new();
+                        for (idx, tr) in chunk.iter().cloned().enumerate() {
+                            let it = innertube.clone();
+                            set.spawn(async move { (idx, cadenza_core::integrations::spotify::match_track(&it, &tr).await) });
+                        }
+                        let mut batch: Vec<(usize, Option<SongItem>)> = Vec::new();
+                        while let Some(Ok(item)) = set.join_next().await {
+                            batch.push(item);
+                        }
+                        batch.sort_by_key(|(idx, _)| *idx);
+                        for (_, found) in batch {
+                            if let Some(song) = found {
+                                if !matched.iter().any(|x| x.id == song.id) {
+                                    matched.push(song);
+                                }
+                            }
+                        }
+                    }
+                    if matched.is_empty() {
+                        let _ = outgoing.send(Reply::Toast("Couldn't match tracks from that Apple Music link.".into()));
+                        wake();
+                    } else {
+                        let count = matched.len();
+                        create_imported_playlist(
+                            &innertube,
+                            &library,
+                            &lib_outgoing,
+                            &outgoing,
+                            &wake,
+                            name.clone(),
+                            Some("Imported from Apple Music".into()),
+                            cover_url,
+                            matched,
+                            format!("Imported \u{201c}{name}\u{201d} ({count} tracks) from Apple Music."),
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let _ = outgoing.send(Reply::Toast(e));
+                    wake();
+                }
+            }
+            return;
+        }
+    }
+
+    let _ = outgoing.send(Reply::Toast(
+        "Paste a YouTube, Spotify, Apple Music, or Cadenza playlist link.".into(),
+    ));
+    wake();
+}
+
+async fn fetch_apple_music_public(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(String, Option<String>, Vec<cadenza_core::integrations::spotify::SpotifyTrack>), String> {
+    let resp = http
+        .get(url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        )
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach Apple Music ({e})."))?;
+    if !resp.status().is_success() {
+        return Err(format!("Apple Music returned HTTP {}.", resp.status().as_u16()));
+    }
+    let html = resp
+        .text()
+        .await
+        .map_err(|_| "Couldn't read Apple Music page.".to_string())?;
+
+    let mut title = extract_html_meta(&html, "og:title")
+        .map(|t| t.split(" on Apple Music").next().unwrap_or(&t).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Apple Music Playlist".to_string());
+    let cover = extract_html_meta(&html, "og:image");
+    let mut tracks: Vec<cadenza_core::integrations::spotify::SpotifyTrack> = Vec::new();
+
+    // Parse all <script type="application/ld+json"> blocks for MusicPlaylist / MusicAlbum tracklists
+    let mut rest = html.as_str();
+    while let Some(pos) = rest.find("application/ld+json") {
+        rest = &rest[pos + 19..];
+        let Some(gt) = rest.find('>') else { break };
+        rest = &rest[gt + 1..];
+        let Some(end) = rest.find("</script>") else { break };
+        let json_str = rest[..end].trim();
+        rest = &rest[end + 9..];
+        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+            if let Some(n) = val.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                title = n.to_string();
+            }
+            if let Some(arr) = val.get("track").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(tname) = item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let mut artists = Vec::new();
+                    if let Some(by) = item.get("byArtist") {
+                        if let Some(arr_a) = by.as_array() {
+                            for a in arr_a {
+                                if let Some(an) = a.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                                    artists.push(an.to_string());
+                                }
+                            }
+                        } else if let Some(an) = by.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            artists.push(an.to_string());
+                        }
+                    }
+                    tracks.push(cadenza_core::integrations::spotify::SpotifyTrack {
+                        title: html_unescape_basic(tname),
+                        artists: artists.into_iter().map(|a| html_unescape_basic(&a)).collect(),
+                        album: None,
+                        duration_sec: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback: parse Apple Music's embedded serialized-server-data JSON if LD+JSON had no tracks
+    if tracks.is_empty() {
+        let mut cursor = html.as_str();
+        while let Some(idx) = cursor.find("\"trackName\":\"") {
+            cursor = &cursor[idx + 13..];
+            let Some(end_t) = cursor.find('"') else { break };
+            let tname = cursor[..end_t].trim().to_string();
+            let window = &cursor[..cursor.len().min(400)];
+            let artist = window
+                .find("\"artistName\":\"")
+                .and_then(|ai| {
+                    let sub = &window[ai + 14..];
+                    sub.find('"').map(|ae| sub[..ae].trim().to_string())
+                })
+                .unwrap_or_default();
+            if !tname.is_empty() && !tracks.iter().any(|t| t.title.eq_ignore_ascii_case(&tname)) {
+                tracks.push(cadenza_core::integrations::spotify::SpotifyTrack {
+                    title: html_unescape_basic(&tname),
+                    artists: if artist.is_empty() { Vec::new() } else { vec![html_unescape_basic(&artist)] },
+                    album: None,
+                    duration_sec: None,
+                });
+            }
+            if tracks.len() >= 60 {
+                break;
+            }
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err("Couldn't find public tracks on that Apple Music link.".into());
+    }
+    tracks.truncate(60);
+    Ok((html_unescape_basic(&title), cover, tracks))
+}
+
+fn extract_html_meta(html: &str, property: &str) -> Option<String> {
+    let needle = format!("property=\"{property}\"");
+    let pos = html.find(&needle)?;
+    let slice = &html[pos..html.len().min(pos + 512)];
+    let cpos = slice.find("content=\"")?;
+    let val = &slice[cpos + 9..];
+    let end = val.find('"')?;
+    let out = val[..end].trim();
+    (!out.is_empty()).then(|| out.to_string())
+}
+
+fn html_unescape_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 async fn load_collection(innertube: &InnerTube, library: &Library, id: &CollectionId) -> Result<Collection, String> {

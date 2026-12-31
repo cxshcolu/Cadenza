@@ -1075,6 +1075,208 @@ pub async fn push_cloud_plays_batch(
     Ok(())
 }
 
+/// Fetches synced followed artists from `user_sync_state.prefs_json.followedArtists`.
+pub async fn fetch_followed_artists(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if !userid.starts_with("CD-") {
+        return Ok(None);
+    }
+    let mut req = http
+        .get(format!("{}/rest/v1/user_sync_state", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("select", "prefs_json".to_string()),
+            ("limit", "1".to_string()),
+        ])
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| format!("Sync state fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Sync state fetch HTTP {}", resp.status().as_u16()));
+    }
+    let rows: Vec<Value> = resp.json().await.unwrap_or_default();
+    let Some(prefs) = rows.first().and_then(|r| r.get("prefs_json")) else {
+        return Ok(None);
+    };
+    let Some(arr) = prefs.get("followedArtists").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(Some(list))
+}
+
+/// Upserts followed artists into `user_sync_state.prefs_json.followedArtists` without overwriting other keys.
+pub async fn upsert_followed_artists(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+    followed: &[String],
+) -> Result<(), String> {
+    if !userid.starts_with("CD-") {
+        return Ok(());
+    }
+    // Preserve any existing prefs_json keys before upserting
+    let mut prefs_obj = serde_json::Map::new();
+    let mut get_req = http
+        .get(format!("{}/rest/v1/user_sync_state", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("select", "prefs_json".to_string()),
+            ("limit", "1".to_string()),
+        ])
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        get_req = get_req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    if let Ok(resp) = get_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(rows) = resp.json::<Vec<Value>>().await {
+                if let Some(map) = rows.first().and_then(|r| r.get("prefs_json")).and_then(Value::as_object) {
+                    prefs_obj = map.clone();
+                }
+            }
+        }
+    }
+    prefs_obj.insert("followedArtists".to_string(), serde_json::json!(followed));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let body = serde_json::json!({
+        "userid": userid,
+        "prefs_json": Value::Object(prefs_obj),
+        "updated_at": now_ms,
+    });
+    let mut post_req = http
+        .post(format!("{}/rest/v1/user_sync_state?on_conflict=userid", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "resolution=merge-duplicates,return=minimal")
+        .json(&body)
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        post_req = post_req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = post_req.send().await.map_err(|e| format!("Followed artists push failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Followed artists push HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
+/// Fetches synced permanently-unlocked badge IDs from `user_sync_state.prefs_json.unlockedBadges`.
+pub async fn fetch_unlocked_badges(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+) -> Result<Vec<String>, String> {
+    if !userid.starts_with("CD-") {
+        return Ok(Vec::new());
+    }
+    let mut req = http
+        .get(format!("{}/rest/v1/user_sync_state", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("select", "prefs_json".to_string()),
+            ("limit", "1".to_string()),
+        ])
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| format!("Badges fetch failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Badges fetch HTTP {}", resp.status().as_u16()));
+    }
+    let rows: Vec<Value> = resp.json().await.unwrap_or_default();
+    let list: Vec<String> = rows
+        .first()
+        .and_then(|r| r.get("prefs_json"))
+        .and_then(|p| p.get("unlockedBadges"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(list)
+}
+
+/// Upserts permanently-unlocked badge IDs into `user_sync_state.prefs_json.unlockedBadges` (preserving other keys).
+pub async fn upsert_unlocked_badges(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    userid: &str,
+    badges: &[String],
+) -> Result<(), String> {
+    if !userid.starts_with("CD-") {
+        return Ok(());
+    }
+    let mut prefs_obj = serde_json::Map::new();
+    let mut get_req = http
+        .get(format!("{}/rest/v1/user_sync_state", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", format!("eq.{userid}")),
+            ("select", "prefs_json".to_string()),
+            ("limit", "1".to_string()),
+        ])
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        get_req = get_req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    if let Ok(resp) = get_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(rows) = resp.json::<Vec<Value>>().await {
+                if let Some(map) = rows.first().and_then(|r| r.get("prefs_json")).and_then(Value::as_object) {
+                    prefs_obj = map.clone();
+                }
+            }
+        }
+    }
+    prefs_obj.insert("unlockedBadges".to_string(), serde_json::json!(badges));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let body = serde_json::json!({
+        "userid": userid,
+        "prefs_json": Value::Object(prefs_obj),
+        "updated_at": now_ms,
+    });
+    let mut post_req = http
+        .post(format!("{}/rest/v1/user_sync_state?on_conflict=userid", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "resolution=merge-duplicates,return=minimal")
+        .json(&body)
+        .timeout(Duration::from_secs(10));
+    if cfg.anon_key.starts_with("eyJ") {
+        post_req = post_req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = post_req.send().await.map_err(|e| format!("Badges push failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Badges push HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
 // --- Cadenza Connect (Spotify-Style Live Output Switcher & Remote Control) ---
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1375,4 +1577,214 @@ pub async fn upsert_live_session(
         }
     }
     Err(format!("upsert_live_session HTTP {}", resp.status().as_u16()))
+}
+
+// --- Listen Together (Jam Mode) ---
+// Reuses `user_live_session` with `userid = "JAM-<6-CHAR-CODE>"` so zero SQL migrations are needed.
+
+fn normalize_jam_userid(code: &str) -> Result<String, String> {
+    let upper = code.trim().to_ascii_uppercase();
+    let stripped = upper.strip_prefix("JAM-").unwrap_or(&upper);
+    let clean: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
+    if clean.is_empty() {
+        return Err("Empty Jam room code".to_string());
+    }
+    Ok(format!("JAM-{clean}"))
+}
+
+/// Upserts the host's current playback state for a Listen Together Jam room (`userid = "JAM-{code}"`).
+pub async fn jam_upsert_room(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    code: &str,
+    session: &LiveSession,
+) -> Result<(), String> {
+    let userid = normalize_jam_userid(code)?;
+    let mut payload = serde_json::to_value(session).map_err(|e| format!("Jam serialize failed: {e}"))?;
+    if let Value::Object(ref mut map) = payload {
+        map.insert("userid".to_string(), Value::String(userid));
+    }
+    upsert_live_session(http, cfg, &payload).await
+}
+
+/// Max age (2 hours) before an abandoned Jam room is considered stale and auto-pruned.
+pub const JAM_STALE_TIMEOUT_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// Fetches the latest playback state for a Listen Together Jam room (`userid = "JAM-{code}"`).
+/// Automatically prunes rooms older than 2 hours so crashed/abandoned Jams never linger.
+pub async fn jam_fetch_room(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    code: &str,
+) -> Result<Option<LiveSession>, String> {
+    let userid = normalize_jam_userid(code)?;
+    let session = fetch_live_session(http, cfg, &userid).await?;
+    if let Some(ref s) = session {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if s.updated_at > 0 && now_ms > s.updated_at && (now_ms - s.updated_at) > JAM_STALE_TIMEOUT_MS {
+            let _ = jam_delete_room(http, cfg, code).await;
+            return Ok(None);
+        }
+    }
+    Ok(session)
+}
+
+/// Deletes any stale `JAM-*` rows in `user_live_session` whose `updated_at` is older than `cutoff_ms`.
+pub async fn jam_prune_stale(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    cutoff_ms: i64,
+) -> Result<(), String> {
+    let mut req = http
+        .delete(format!("{}/rest/v1/user_live_session", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[
+            ("userid", "like.JAM-*".to_string()),
+            ("updated_at", format!("lt.{cutoff_ms}")),
+        ])
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let _ = req.send().await;
+    Ok(())
+}
+
+/// Deletes a Listen Together Jam room row (`userid = "JAM-{code}"`) from `user_live_session`.
+pub async fn jam_delete_room(
+    http: &reqwest::Client,
+    cfg: &SupabaseConfig,
+    code: &str,
+) -> Result<(), String> {
+    let userid = normalize_jam_userid(code)?;
+    let mut req = http
+        .delete(format!("{}/rest/v1/user_live_session", cfg.url))
+        .header("apikey", &cfg.anon_key)
+        .query(&[("userid", format!("eq.{userid}"))])
+        .timeout(Duration::from_secs(8));
+    if cfg.anon_key.starts_with("eyJ") {
+        req = req.header("Authorization", format!("Bearer {}", cfg.anon_key));
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("jam_delete_room HTTP {}", resp.status().as_u16()))
+    }
+}
+
+/// Runs a Supabase Realtime Broadcast WebSocket for a Listen Together Jam room
+/// (`topic = "realtime:cadenza-jam:{CODE}"`, `event = "jam"`) for sub-150ms pause/play/seek sync.
+pub async fn run_realtime_jam<F>(
+    cfg: &SupabaseConfig,
+    code: &str,
+    outbound_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value),
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let clean = normalize_jam_userid(code)?
+        .strip_prefix("JAM-")
+        .unwrap_or(code)
+        .to_string();
+    let base = cfg
+        .url
+        .trim_end_matches('/')
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let ws_url = format!("{base}/realtime/v1/websocket?apikey={}&vsn=1.0.0", cfg.anon_key);
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| format!("jam realtime connect: {e}"))?;
+    let (mut sink, mut stream) = ws_stream.split();
+    let topic = format!("realtime:cadenza-jam:{clean}");
+    let mut ref_num: u64 = 1;
+
+    let join = serde_json::json!({
+        "topic": topic,
+        "event": "phx_join",
+        "payload": {
+            "config": {
+                "broadcast": { "self": false, "ack": false }
+            }
+        },
+        "ref": ref_num.to_string(),
+    });
+    sink.send(Message::Text(join.to_string().into()))
+        .await
+        .map_err(|e| format!("jam realtime join: {e}"))?;
+
+    let mut hb = tokio::time::interval(Duration::from_secs(25));
+    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    hb.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = hb.tick() => {
+                ref_num = ref_num.wrapping_add(1);
+                let ping = serde_json::json!({
+                    "topic": "phoenix",
+                    "event": "heartbeat",
+                    "payload": {},
+                    "ref": ref_num.to_string(),
+                });
+                sink.send(Message::Text(ping.to_string().into()))
+                    .await
+                    .map_err(|e| format!("jam realtime hb: {e}"))?;
+            }
+            maybe_out = outbound_rx.recv() => {
+                let Some(msg) = maybe_out else {
+                    return Ok(());
+                };
+                ref_num = ref_num.wrapping_add(1);
+                let frame = serde_json::json!({
+                    "topic": topic,
+                    "event": "broadcast",
+                    "payload": {
+                        "type": "broadcast",
+                        "event": "jam",
+                        "payload": msg,
+                    },
+                    "ref": ref_num.to_string(),
+                });
+                sink.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .map_err(|e| format!("jam realtime send: {e}"))?;
+            }
+            maybe_in = stream.next() => {
+                match maybe_in {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("event").and_then(Value::as_str) == Some("broadcast") {
+                                if let Some(inner) = v.get("payload").and_then(|p| p.get("payload")).cloned() {
+                                    on_event(inner);
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = sink.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err("jam realtime closed".into());
+                    }
+                    Some(Err(e)) => {
+                        return Err(format!("jam realtime recv: {e}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
